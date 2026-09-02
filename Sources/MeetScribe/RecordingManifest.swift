@@ -25,6 +25,32 @@ struct TranscriptRunMetadata: Codable, Equatable, Sendable {
     var completedAt: Date
     var model: String
     var processorID: String?
+    var processing: TranscriptProcessingMetadata?
+
+    init(
+        completedAt: Date,
+        model: String,
+        processorID: String? = nil,
+        processing: TranscriptProcessingMetadata? = nil
+    ) {
+        self.completedAt = completedAt
+        self.model = model
+        self.processorID = processorID
+        self.processing = processing
+    }
+}
+
+enum TranscriptProcessingPhase: String, Codable, Sendable {
+    case succeeded
+    case failed
+}
+
+struct TranscriptProcessingMetadata: Codable, Equatable, Sendable {
+    var processorID: String
+    var phase: TranscriptProcessingPhase
+    var attempts: Int
+    var lastAttemptedAt: Date
+    var lastError: String?
 }
 
 struct DestinationPublication: Codable, Equatable, Identifiable, Sendable {

@@ -24,6 +24,9 @@ struct RecordingRecord: Identifiable, Equatable, Sendable {
     var id: String { assetDir.standardizedFileURL.path }
     var basename: String { assetDir.lastPathComponent }
     var hasTranscript: Bool { FileManager.default.fileExists(atPath: noteURL.path) }
+    var needsTranscriptProcessing: Bool {
+        hasTranscript && manifest?.transcript?.processorID == nil
+    }
     var hasPublicationFailure: Bool {
         manifest?.destinations.contains { $0.phase == .failed } == true
     }

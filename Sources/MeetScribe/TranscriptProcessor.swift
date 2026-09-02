@@ -7,7 +7,49 @@ struct TranscriptProcessingResult: Sendable {
 
 protocol TranscriptProcessing: Sendable {
     var id: String { get }
-    func process(_ markdown: String) throws -> TranscriptProcessingResult?
+    func process(
+        _ markdown: String,
+        correction: String?
+    ) throws -> TranscriptProcessingResult?
+}
+
+extension TranscriptProcessing {
+    func process(_ markdown: String) throws -> TranscriptProcessingResult? {
+        try process(markdown, correction: nil)
+    }
+}
+
+protocol TranscriptProcessorRetryableError: Error {
+    var retryInstruction: String { get }
+}
+
+enum TranscriptValidationFailure: String, Error, LocalizedError, Sendable {
+    case missingSections
+    case frontmatterChanged
+    case metadataChanged
+    case turnMarkersChanged
+    case excessiveExpansion
+    case globalContentLoss
+    case turnContentLoss
+
+    var errorDescription: String? {
+        switch self {
+        case .missingSections:
+            "the Summary and Transcript sections are missing or out of order"
+        case .frontmatterChanged:
+            "the YAML frontmatter changed"
+        case .metadataChanged:
+            "the MeetScribe metadata comment changed"
+        case .turnMarkersChanged:
+            "one or more timestamps or speaker labels changed"
+        case .excessiveExpansion:
+            "the transcript body expanded beyond the safety limit"
+        case .globalContentLoss:
+            "too much transcript content was omitted"
+        case .turnContentLoss:
+            "one or more transcript turns lost too much content"
+        }
+    }
 }
 
 enum TranscriptProcessorSupport {
@@ -58,32 +100,44 @@ enum TranscriptProcessorSupport {
     }
 
     static func structurallyValid(original: String, processed: String) -> Bool {
+        validationFailure(original: original, processed: processed) == nil
+    }
+
+    static func validationFailure(
+        original: String,
+        processed: String
+    ) -> TranscriptValidationFailure? {
         guard let summary = processed.range(of: "## Summary"),
               let transcript = processed.range(of: "## Transcript"),
-              summary.lowerBound < transcript.lowerBound,
-              frontmatter(in: original) == frontmatter(in: processed),
-              metadataComment(in: original) == metadataComment(in: processed)
-        else {
-            return false
+              summary.lowerBound < transcript.lowerBound
+        else { return .missingSections }
+        guard frontmatter(in: original) == frontmatter(in: processed) else {
+            return .frontmatterChanged
+        }
+        guard metadataComment(in: original) == metadataComment(in: processed) else {
+            return .metadataChanged
         }
         let originalTurns = transcriptTurns(in: original)
         let processedTurns = transcriptTurns(in: processed)
         guard originalTurns.map(\.marker) == processedTurns.map(\.marker) else {
-            return false
+            return .turnMarkersChanged
         }
 
         let originalTokens = originalTurns.flatMap(\.tokens)
         let processedTokens = processedTurns.flatMap(\.tokens)
-        guard !originalTokens.isEmpty else { return processedTokens.isEmpty }
+        guard !originalTokens.isEmpty else {
+            return processedTokens.isEmpty ? nil : .excessiveExpansion
+        }
         guard processedTokens.count <= Int(Double(originalTokens.count) * 1.25) + 8 else {
-            return false
+            return .excessiveExpansion
         }
         guard tokenOverlap(originalTokens, processedTokens) * 100
             >= originalTokens.count * minimumGlobalTokenRetentionPercent
         else {
-            return false
+            return .globalContentLoss
         }
-        return zip(originalTurns, processedTurns).allSatisfy { originalTurn, processedTurn in
+        let turnsAreSafe = zip(originalTurns, processedTurns).allSatisfy {
+            originalTurn, processedTurn in
             guard !originalTurn.tokens.isEmpty else {
                 return processedTurn.tokens.isEmpty
             }
@@ -97,6 +151,7 @@ enum TranscriptProcessorSupport {
             return overlap * 100
                 >= originalTurn.tokens.count * minimumTurnTokenRetentionPercent
         }
+        return turnsAreSafe ? nil : .turnContentLoss
     }
 
     private static func frontmatter(in markdown: String) -> String? {
@@ -168,8 +223,14 @@ enum TranscriptProcessorSupport {
 struct ClaudeCodeTranscriptProcessor: TranscriptProcessing {
     let id = "claude-code"
 
-    func process(_ markdown: String) throws -> TranscriptProcessingResult? {
-        guard let result = try ClaudeCleaner.clean(markdown) else { return nil }
+    func process(
+        _ markdown: String,
+        correction: String?
+    ) throws -> TranscriptProcessingResult? {
+        guard let result = try ClaudeCleaner.clean(
+            markdown,
+            correction: correction)
+        else { return nil }
         return TranscriptProcessingResult(
             markdown: result.markdown,
             topicSlug: result.topicSlug)
@@ -179,8 +240,14 @@ struct ClaudeCodeTranscriptProcessor: TranscriptProcessing {
 struct KiroCLITranscriptProcessor: TranscriptProcessing {
     let id = "kiro-cli"
 
-    func process(_ markdown: String) throws -> TranscriptProcessingResult? {
-        guard let result = try KiroCleaner.clean(markdown) else { return nil }
+    func process(
+        _ markdown: String,
+        correction: String?
+    ) throws -> TranscriptProcessingResult? {
+        guard let result = try KiroCleaner.clean(
+            markdown,
+            correction: correction)
+        else { return nil }
         return TranscriptProcessingResult(
             markdown: result.markdown,
             topicSlug: result.topicSlug)
@@ -191,10 +258,10 @@ struct CommandTranscriptProcessor: TranscriptProcessing {
     let id = "custom-command"
     let configuration: AgentConfiguration
 
-    enum ProcessorError: Error, LocalizedError {
+    enum ProcessorError: Error, LocalizedError, Equatable, TranscriptProcessorRetryableError {
         case missingExecutable
         case missingTopic
-        case invalidOutput
+        case invalidOutput(TranscriptValidationFailure)
 
         var errorDescription: String? {
             switch self {
@@ -202,13 +269,27 @@ struct CommandTranscriptProcessor: TranscriptProcessing {
                 "Choose an executable for the custom transcript agent."
             case .missingTopic:
                 "The custom transcript agent returned a transcript without the required topic name."
-            case .invalidOutput:
-                "The custom transcript agent returned incomplete or structurally unsafe Markdown."
+            case .invalidOutput(let reason):
+                "The custom transcript agent returned unsafe Markdown: \(reason.localizedDescription)."
+            }
+        }
+
+        var retryInstruction: String {
+            switch self {
+            case .missingTopic:
+                "The first line must be the required topic comment."
+            case .invalidOutput(let reason):
+                "Correct this validation failure: \(reason.localizedDescription)."
+            case .missingExecutable:
+                ""
             }
         }
     }
 
-    func process(_ markdown: String) throws -> TranscriptProcessingResult? {
+    func process(
+        _ markdown: String,
+        correction: String?
+    ) throws -> TranscriptProcessingResult? {
         let executable = (configuration.customExecutable as NSString).expandingTildeInPath
         guard executable.hasPrefix("/"),
               FileManager.default.isExecutableFile(atPath: executable)
@@ -227,6 +308,10 @@ struct CommandTranscriptProcessor: TranscriptProcessing {
         if !replacedPrompt {
             arguments.append(configuration.customPrompt)
         }
+        if let correction {
+            arguments.append(
+                "Your previous output was rejected. \(correction) Regenerate the complete Markdown.")
+        }
 
         let output = try Subprocess.run(
             executable,
@@ -240,8 +325,11 @@ struct CommandTranscriptProcessor: TranscriptProcessing {
         guard let slug else {
             throw ProcessorError.missingTopic
         }
-        guard TranscriptProcessorSupport.structurallyValid(original: markdown, processed: body) else {
-            throw ProcessorError.invalidOutput
+        if let failure = TranscriptProcessorSupport.validationFailure(
+            original: markdown,
+            processed: body)
+        {
+            throw ProcessorError.invalidOutput(failure)
         }
         return TranscriptProcessingResult(markdown: body, topicSlug: slug)
     }

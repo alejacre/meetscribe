@@ -5,6 +5,7 @@ final class RecordingBackgroundWorkController {
     private let state: AppState
     private let notifier: Notifier
     private let transcriptionRunner: RecordingTranscriptionRunner
+    private let processingRunner: RecordingTranscriptProcessingRunner
     private let publicationRunner: RecordingPublicationRunner
     private var activeTranscriptions: Set<String> = []
     private var activePublications: Set<String> = []
@@ -17,12 +18,43 @@ final class RecordingBackgroundWorkController {
         state: AppState,
         notifier: Notifier,
         transcriptionRunner: RecordingTranscriptionRunner,
+        processingRunner: RecordingTranscriptProcessingRunner = .live,
         publicationRunner: RecordingPublicationRunner
     ) {
         self.state = state
         self.notifier = notifier
         self.transcriptionRunner = transcriptionRunner
+        self.processingRunner = processingRunner
         self.publicationRunner = publicationRunner
+    }
+
+    func processTranscript(
+        session: RecordingSession,
+        configuration: RecordingTranscriptionConfiguration,
+        destinationConfiguration: DestinationConfiguration
+    ) {
+        let key = session.assetDir.standardizedFileURL.path
+        guard activeTranscriptions.insert(key).inserted else { return }
+        state.transcribingCount = activeTranscriptions.count
+        let runner = processingRunner
+        Task.detached(priority: .utility) { [weak self] in
+            do {
+                let result = try runner.run(session, configuration)
+                await MainActor.run { [weak self] in
+                    self?.finishProcessing(
+                        result: result,
+                        key: key,
+                        destinationConfiguration: destinationConfiguration)
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.finishProcessingFailure(
+                        error.localizedDescription,
+                        session: session,
+                        key: key)
+                }
+            }
+        }
     }
 
     func transcribe(
@@ -170,6 +202,50 @@ final class RecordingBackgroundWorkController {
             category: "TRANSCRIBE_FAILED",
             userInfo: ["notePath": session.noteURL.path])
         recordTranscriptionFailure(description, for: key)
+        finishTranscriptionWork(key: key)
+    }
+
+    private func finishProcessing(
+        result: RecordingTranscriptionResult,
+        key: String,
+        destinationConfiguration: DestinationConfiguration
+    ) {
+        let finalNote = result.finalSession.noteURL
+        if let warning = result.processingWarning {
+            notifier.notify(
+                title: "Transcript agent skipped",
+                body: warning,
+                category: "INFO",
+                userInfo: ["notePath": finalNote.path])
+            state.lastError = warning
+        } else if let processorID = result.processorID {
+            state.lastError = nil
+            notifier.notify(
+                title: "Transcript processed",
+                body: "Completed with \(processorID).",
+                category: "INFO",
+                userInfo: ["notePath": finalNote.path])
+            if destinationConfiguration.hasEnabledDestination {
+                publish(
+                    session: result.finalSession,
+                    configuration: destinationConfiguration)
+            }
+        }
+        finishTranscriptionWork(key: key)
+    }
+
+    private func finishProcessingFailure(
+        _ description: String,
+        session: RecordingSession,
+        key: String
+    ) {
+        let warning = "Transcript processing failed: \(description)"
+        state.lastError = warning
+        notifier.notify(
+            title: "Transcript processing failed",
+            body: "The local transcript is unchanged.",
+            category: "INFO",
+            userInfo: ["notePath": session.noteURL.path])
         finishTranscriptionWork(key: key)
     }
 

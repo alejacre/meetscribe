@@ -101,6 +101,11 @@ final class ClaudeCleanerTests: XCTestCase {
         let cleaned = cleanedTranscript("[00:00:01] **Me:** Hello.")
             .replacingOccurrences(of: "model=test", with: "model=other")
         XCTAssertFalse(ClaudeCleaner.structurallyValid(original: original, cleaned: cleaned))
+        XCTAssertEqual(
+            TranscriptProcessorSupport.validationFailure(
+                original: original,
+                processed: cleaned),
+            .metadataChanged)
     }
 
     func testStructuralValidationRejectsReplacedTranscriptText() {

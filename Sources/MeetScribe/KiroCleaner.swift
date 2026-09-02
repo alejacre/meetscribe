@@ -9,10 +9,10 @@ enum KiroCleaner {
         let topicSlug: String
     }
 
-    enum CleanError: Error, LocalizedError {
+    enum CleanError: Error, LocalizedError, Equatable, TranscriptProcessorRetryableError {
         case unavailable
         case missingTopic
-        case invalidOutput
+        case invalidOutput(TranscriptValidationFailure)
         case sessionCleanupFailed
 
         var errorDescription: String? {
@@ -21,15 +21,30 @@ enum KiroCleaner {
                 "Kiro CLI is configured, but the `kiro-cli` executable is unavailable"
             case .missingTopic:
                 "Kiro returned a transcript without the required topic name"
-            case .invalidOutput:
-                "Kiro returned an incomplete or structurally unsafe transcript"
+            case .invalidOutput(let reason):
+                "Kiro returned an unsafe transcript: \(reason.localizedDescription)"
             case .sessionCleanupFailed:
                 "Kiro processed the transcript, but its temporary local session could not be deleted"
             }
         }
+
+        var retryInstruction: String {
+            switch self {
+            case .missingTopic:
+                "The first line must be the required topic comment."
+            case .invalidOutput(let reason):
+                "Correct this validation failure: \(reason.localizedDescription)."
+            case .unavailable, .sessionCleanupFailed:
+                ""
+            }
+        }
     }
 
-    static func clean(_ markdown: String, binary: String? = nil) throws -> Result? {
+    static func clean(
+        _ markdown: String,
+        binary: String? = nil,
+        correction: String? = nil
+    ) throws -> Result? {
         guard let bin = binary ?? ToolFinder.findTool("kiro-cli"),
               FileManager.default.isExecutableFile(atPath: bin)
         else {
@@ -45,7 +60,10 @@ enum KiroCleaner {
         var environment = Subprocess.restrictedEnvironment
         environment["NO_COLOR"] = "1"
         environment["TERM"] = "dumb"
-        let request = prompt + "\n\nTranscript follows:\n\n" + markdown
+        let effectivePrompt = correction.map {
+            prompt + "\n\nYour previous output was rejected. \($0) Regenerate the complete Markdown."
+        } ?? prompt
+        let request = effectivePrompt + "\n\nTranscript follows:\n\n" + markdown
         let raw: String
         do {
             raw = try Subprocess.run(
@@ -80,13 +98,13 @@ enum KiroCleaner {
         let output = extractMarkdown(from: raw)
         let (slug, body) = TranscriptProcessorSupport.extractTopic(output)
         guard let slug else { throw CleanError.missingTopic }
-        guard TranscriptProcessorSupport.structurallyValid(
+        guard let failure = TranscriptProcessorSupport.validationFailure(
             original: markdown,
             processed: body)
         else {
-            throw CleanError.invalidOutput
+            return Result(markdown: body, topicSlug: slug)
         }
-        return Result(markdown: body, topicSlug: slug)
+        throw CleanError.invalidOutput(failure)
     }
 
     static func extractMarkdown(from output: String) -> String {

@@ -33,6 +33,7 @@ final class RecordingCoordinator: ObservableObject {
         recorderFactory: @escaping () -> any AudioRecording = { AudioRecorder() },
         mixer: @escaping (RecordingSession) async throws -> Void = { try await AudioRecorder.mix(session: $0) },
         transcriptionRunner: RecordingTranscriptionRunner = .live,
+        processingRunner: RecordingTranscriptProcessingRunner = .live,
         publicationRunner: RecordingPublicationRunner = .live,
         silenceAutoStopInterval: TimeInterval = RecordingCoordinator.meetingSilenceAutoStopInterval,
         enableSystemIntegrations: Bool = true
@@ -47,6 +48,7 @@ final class RecordingCoordinator: ObservableObject {
             state: state,
             notifier: notifier,
             transcriptionRunner: transcriptionRunner,
+            processingRunner: processingRunner,
             publicationRunner: publicationRunner)
         self.detector = detector ?? MeetingDetector(appDefinitions: {
             Dictionary(uniqueKeysWithValues: settings.meetingRules.map {
@@ -391,6 +393,18 @@ final class RecordingCoordinator: ObservableObject {
 
     func retryTranscription(note: URL) {
         transcribeInBackground(session: RecordingSession(existingNote: note))
+    }
+
+    func retryTranscriptProcessing(note: URL) {
+        let session = RecordingSession(existingNote: note)
+        backgroundWork.processTranscript(
+            session: session,
+            configuration: RecordingTranscriptionConfiguration(
+                mlxWhisperPath: settings.mlxWhisperPath,
+                whisperModel: settings.whisperModel,
+                agentConfiguration: settings.agentConfiguration,
+                retentionConfiguration: settings.retentionConfiguration),
+            destinationConfiguration: settings.destinationConfiguration)
     }
 
     func moveToTrash(_ recording: RecordingRecord) {
