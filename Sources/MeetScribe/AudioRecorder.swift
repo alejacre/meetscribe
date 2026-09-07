@@ -2,6 +2,7 @@ import Foundation
 import ScreenCaptureKit
 import AVFoundation
 import CoreGraphics
+import IOKit.audio
 
 protocol AudioRecording: AnyObject, Sendable {
     var sourceWarning: String? { get }
@@ -21,6 +22,18 @@ extension AudioRecording {
 
 final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     static let audibleRMSThreshold: Float = 0.005
+
+    struct MicrophoneDevice: Equatable, Sendable {
+        enum Transport: Equatable, Sendable {
+            case builtIn
+            case wireless
+            case virtual
+            case physical
+        }
+
+        let uniqueID: String
+        let transport: Transport
+    }
 
     private var stream: SCStream?
     private var micFile: AVAudioFile?
@@ -82,7 +95,17 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
         let config = SCStreamConfiguration()
         config.capturesAudio = true
         config.excludesCurrentProcessAudio = true
-        config.captureMicrophone = audioMode.capturesMicrophone
+        let capturesMicrophone = Self.configureMicrophoneCapture(
+            config,
+            requested: audioMode.capturesMicrophone)
+        if audioMode.capturesMicrophone, !capturesMicrophone {
+            stateLock.withLock {
+                sourceWarningValue =
+                    "Microphone capture was skipped to avoid taking over wireless headphones "
+                    + "because no built-in or wired input was available. "
+                    + "Computer audio is still being recorded."
+            }
+        }
         config.sampleRate = 48_000
         config.channelCount = 1
         // SCK requires a video stream; keep it tiny and never write it
@@ -96,7 +119,7 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
         // a missing video output once per second.
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
-        if audioMode.capturesMicrophone {
+        if capturesMicrophone {
             try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue)
         }
         stateLock.withLock { self.stream = stream }
@@ -104,7 +127,9 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
             try await stream.startCapture()
             stateLock.withLock { lastMeetingAudioActivityValue = Date() }
         } catch {
+            try? await stream.stopCapture()
             stateLock.withLock { self.stream = nil }
+            self.session = nil
             throw error
         }
     }
@@ -214,6 +239,82 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
         displayIDs.firstIndex(where: isBuiltIn)
             ?? displayIDs.firstIndex(of: mainDisplayID)
             ?? displayIDs.indices.first
+    }
+
+    @discardableResult
+    static func configureMicrophoneCapture(
+        _ config: SCStreamConfiguration,
+        requested: Bool,
+        defaultDevice: MicrophoneDevice?,
+        availableDevices: [MicrophoneDevice]
+    ) -> Bool {
+        guard requested,
+              let device = preferredMicrophoneDevice(
+                defaultDevice: defaultDevice,
+                availableDevices: availableDevices)
+        else {
+            config.captureMicrophone = false
+            config.microphoneCaptureDeviceID = nil
+            return false
+        }
+        config.captureMicrophone = true
+        config.microphoneCaptureDeviceID = device.uniqueID
+        return true
+    }
+
+    static func preferredMicrophoneDevice(
+        defaultDevice: MicrophoneDevice?,
+        availableDevices: [MicrophoneDevice]
+    ) -> MicrophoneDevice? {
+        if let defaultDevice, defaultDevice.transport != .wireless {
+            return defaultDevice
+        }
+        return availableDevices.first { $0.transport == .builtIn }
+            ?? availableDevices.first { $0.transport == .physical }
+    }
+
+    private static func configureMicrophoneCapture(
+        _ config: SCStreamConfiguration,
+        requested: Bool
+    ) -> Bool {
+        guard requested else {
+            config.captureMicrophone = false
+            config.microphoneCaptureDeviceID = nil
+            return false
+        }
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.microphone],
+            mediaType: .audio,
+            position: .unspecified)
+        return configureMicrophoneCapture(
+            config,
+            requested: true,
+            defaultDevice: AVCaptureDevice.default(for: .audio).map(microphoneDevice),
+            availableDevices: discovery.devices.map(microphoneDevice))
+    }
+
+    private static func microphoneDevice(
+        _ device: AVCaptureDevice
+    ) -> MicrophoneDevice {
+        MicrophoneDevice(
+            uniqueID: device.uniqueID,
+            transport: microphoneTransport(device.transportType))
+    }
+
+    static func microphoneTransport(
+        _ rawValue: Int32
+    ) -> MicrophoneDevice.Transport {
+        switch Int(rawValue) {
+        case kIOAudioDeviceTransportTypeBuiltIn:
+            return .builtIn
+        case kIOAudioDeviceTransportTypeBluetooth,
+             kIOAudioDeviceTransportTypeWireless:
+            return .wireless
+        case kIOAudioDeviceTransportTypeVirtual:
+            return .virtual
+        default:
+            return .physical
+        }
     }
 
     /// Offline mix mic + system into audio.m4a after stop.

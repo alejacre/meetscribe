@@ -1,5 +1,7 @@
 import XCTest
 import AVFoundation
+import ScreenCaptureKit
+import IOKit.audio
 @testable import MeetScribe
 
 final class AudioRecorderTests: XCTestCase {
@@ -34,6 +36,121 @@ final class AudioRecorderTests: XCTestCase {
                 displayIDs: [],
                 mainDisplayID: 50,
                 isBuiltIn: { _ in false }))
+    }
+
+    func testMicrophoneCaptureUsesBuiltInInsteadOfWirelessDefault() {
+        let config = SCStreamConfiguration()
+        let airPods = AudioRecorder.MicrophoneDevice(
+            uniqueID: "airpods",
+            transport: .wireless)
+        let builtIn = AudioRecorder.MicrophoneDevice(
+            uniqueID: "built-in",
+            transport: .builtIn)
+
+        let enabled = AudioRecorder.configureMicrophoneCapture(
+            config,
+            requested: true,
+            defaultDevice: airPods,
+            availableDevices: [airPods, builtIn])
+
+        XCTAssertTrue(enabled)
+        XCTAssertTrue(config.captureMicrophone)
+        XCTAssertEqual(config.microphoneCaptureDeviceID, builtIn.uniqueID)
+    }
+
+    func testMicrophoneCapturePreservesNonWirelessDefault() {
+        let config = SCStreamConfiguration()
+        let usb = AudioRecorder.MicrophoneDevice(
+            uniqueID: "usb",
+            transport: .physical)
+        let builtIn = AudioRecorder.MicrophoneDevice(
+            uniqueID: "built-in",
+            transport: .builtIn)
+
+        let enabled = AudioRecorder.configureMicrophoneCapture(
+            config,
+            requested: true,
+            defaultDevice: usb,
+            availableDevices: [builtIn, usb])
+
+        XCTAssertTrue(enabled)
+        XCTAssertEqual(config.microphoneCaptureDeviceID, usb.uniqueID)
+    }
+
+    func testMicrophoneCaptureFallsBackToPhysicalInputWithoutBuiltIn() {
+        let config = SCStreamConfiguration()
+        let airPods = AudioRecorder.MicrophoneDevice(
+            uniqueID: "airpods",
+            transport: .wireless)
+        let usb = AudioRecorder.MicrophoneDevice(
+            uniqueID: "usb",
+            transport: .physical)
+
+        let enabled = AudioRecorder.configureMicrophoneCapture(
+            config,
+            requested: true,
+            defaultDevice: airPods,
+            availableDevices: [airPods, usb])
+
+        XCTAssertTrue(enabled)
+        XCTAssertEqual(config.microphoneCaptureDeviceID, usb.uniqueID)
+    }
+
+    func testMicrophoneCaptureDisablesInputWhenOnlyWirelessDeviceExists() {
+        let config = SCStreamConfiguration()
+        let airPods = AudioRecorder.MicrophoneDevice(
+            uniqueID: "airpods",
+            transport: .wireless)
+
+        let enabled = AudioRecorder.configureMicrophoneCapture(
+            config,
+            requested: true,
+            defaultDevice: airPods,
+            availableDevices: [airPods])
+
+        XCTAssertFalse(enabled)
+        XCTAssertFalse(config.captureMicrophone)
+        XCTAssertNil(config.microphoneCaptureDeviceID)
+    }
+
+    func testMicrophoneCaptureStaysDisabledWhenNotRequested() {
+        let config = SCStreamConfiguration()
+        let builtIn = AudioRecorder.MicrophoneDevice(
+            uniqueID: "built-in",
+            transport: .builtIn)
+
+        let enabled = AudioRecorder.configureMicrophoneCapture(
+            config,
+            requested: false,
+            defaultDevice: builtIn,
+            availableDevices: [builtIn])
+
+        XCTAssertFalse(enabled)
+        XCTAssertFalse(config.captureMicrophone)
+        XCTAssertNil(config.microphoneCaptureDeviceID)
+    }
+
+    func testMicrophoneTransportClassifiesCoreAudioDeviceTypes() {
+        XCTAssertEqual(
+            AudioRecorder.microphoneTransport(
+                Int32(kIOAudioDeviceTransportTypeBuiltIn)),
+            .builtIn)
+        XCTAssertEqual(
+            AudioRecorder.microphoneTransport(
+                Int32(kIOAudioDeviceTransportTypeBluetooth)),
+            .wireless)
+        XCTAssertEqual(
+            AudioRecorder.microphoneTransport(
+                Int32(kIOAudioDeviceTransportTypeWireless)),
+            .wireless)
+        XCTAssertEqual(
+            AudioRecorder.microphoneTransport(
+                Int32(kIOAudioDeviceTransportTypeVirtual)),
+            .virtual)
+        XCTAssertEqual(
+            AudioRecorder.microphoneTransport(
+                Int32(kIOAudioDeviceTransportTypeUSB)),
+            .physical)
     }
 
     func testIdleRecorderStoresCallbackAndStopsIdempotently() async throws {

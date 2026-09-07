@@ -29,6 +29,7 @@ The project follows semantic versioning once public releases begin.
 
 ### Fixed
 
+- Microphone capture no longer takes over a Bluetooth headset's call audio route
 - Subprocess completion no longer waits indefinitely when a descendant retains an output pipe
 - Meeting-probe failures no longer masquerade as meeting-end events
 - Transcript-agent validation rejects substantial partial transcript loss

@@ -135,6 +135,11 @@ Choose one of the two recording actions in the menu bar:
   you are physically in the meeting room and the room system already carries the
   conversation, avoiding a duplicate local microphone track.
 
+When the system microphone is a Bluetooth headset, MeetScribe records the
+built-in microphone instead so it does not compete for the headset's call audio
+route. If no built-in or wired input is available, recording continues with
+computer audio only and shows a warning.
+
 Set the default under **Settings > General > Default audio**. The global shortcut
 and automatic recordings use that default. Meeting notifications show both
 recording modes as separate actions.

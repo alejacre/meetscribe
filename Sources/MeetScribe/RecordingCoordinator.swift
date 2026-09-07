@@ -201,7 +201,7 @@ final class RecordingCoordinator: ObservableObject {
                 return
             }
             state.elapsedSeconds = 0
-            state.lastError = nil
+            state.lastError = r.sourceWarning
             state.showPermissionHelp = false
             // .common mode: keep ticking while the menu is open (menu tracking pauses default-mode timers)
             let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
@@ -215,9 +215,10 @@ final class RecordingCoordinator: ObservableObject {
                 options: [.idleSystemSleepDisabled],
                 reason: "MeetScribe is recording a meeting")
             notifier.notify(title: "Recording started",
-                            body: recordingStartedMessage(
-                                meeting: associatedMeeting,
-                                audioMode: selectedAudioMode),
+                            body: r.sourceWarning
+                                ?? recordingStartedMessage(
+                                    meeting: associatedMeeting,
+                                    audioMode: selectedAudioMode),
                             category: "INFO",
                             userInfo: ["recording": s.basename])
         } catch {

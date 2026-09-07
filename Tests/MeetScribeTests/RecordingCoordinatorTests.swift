@@ -100,6 +100,29 @@ final class RecordingCoordinatorTests: XCTestCase {
         XCTAssertEqual(recorder.audioMode, .systemOnly)
     }
 
+    func testRecordingSurfacesStartupSourceWarningImmediately() async throws {
+        let root = try temporaryDirectory("coordinator-source-warning")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (settings, suite) = try makeSettings(root: root)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let warning = "Microphone capture was skipped."
+        let recorder = FolderCreatingRecorder()
+        recorder.sourceWarning = warning
+        let state = AppState()
+        let coordinator = RecordingCoordinator(
+            state: state,
+            settings: settings,
+            recorderFactory: { recorder },
+            mixer: { _ in throw TestError.expected },
+            enableSystemIntegrations: false)
+
+        await coordinator.startRecording(audioMode: .microphoneAndSystem)
+
+        XCTAssertEqual(state.phase, .recording)
+        XCTAssertEqual(state.lastError, warning)
+        await coordinator.stopRecording()
+    }
+
     func testRecordingUsesConfiguredDefaultAudioMode() async throws {
         let root = try temporaryDirectory("coordinator-audio-mode")
         defer { try? FileManager.default.removeItem(at: root) }
