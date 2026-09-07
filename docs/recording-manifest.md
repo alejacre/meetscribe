@@ -26,6 +26,10 @@ count, the last attempt time, and the sanitized validation or execution error. T
 rejected agent response is never persisted. This state allows MeetScribe to explain
 a skipped agent after restart and retry processing without running Whisper again.
 
+The attempt count includes automatic Kiro capacity retries. Explicit transient
+capacity failures use bounded backoff at 5, 20, and 60 seconds; permanent failures
+do not consume that retry budget.
+
 `transcript.processorID` remains the marker for a successfully accepted processed
 transcript. Older manifests without `processing` remain valid.
 

@@ -163,6 +163,31 @@ final class KiroCleanerTests: XCTestCase {
         }
     }
 
+    func testClassifiesCapacityAndServiceFailuresAsTransient() throws {
+        let messages = [
+            "429 Too Many Requests",
+            "ThrottlingException: rate exceeded",
+            "Model is overloaded; try again later",
+            "HTTP 503 Service Unavailable",
+            "insufficient capacity",
+        ]
+
+        for message in messages {
+            let error = try XCTUnwrap(KiroCleaner.capacityError(
+                from: SubprocessError.nonZeroExit(1, stderr: message)))
+            XCTAssertTrue(error.isTransientCapacityFailure, message)
+        }
+    }
+
+    func testDoesNotClassifyPermanentOrGenericTimeoutFailuresAsCapacity() {
+        XCTAssertNil(KiroCleaner.capacityError(
+            from: SubprocessError.nonZeroExit(
+                1,
+                stderr: "Authentication failed: invalid profile")))
+        XCTAssertNil(KiroCleaner.capacityError(
+            from: SubprocessError.timeout(300)))
+    }
+
     func testCleanFailsWhenTemporarySessionCannotBeDeleted() throws {
         let root = try temporaryDirectory("kiro-cleanup-failure")
         defer { try? FileManager.default.removeItem(at: root) }

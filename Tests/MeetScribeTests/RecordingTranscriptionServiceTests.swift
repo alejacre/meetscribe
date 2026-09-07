@@ -82,13 +82,15 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
                 mic: [WhisperSegment(start: 0, end: 1, text: "Raw words")],
                 system: [])
         }
+        let delays = RetryDelayRecorder()
 
         let result = try RecordingTranscriptionService.run(
             session: session,
             configuration: configuration,
             trackTranscriber: tracks,
             processorFactory: testProcessorFactory(
-                executable: URL(fileURLWithPath: "/missing/transcript-agent")))
+                executable: URL(fileURLWithPath: "/missing/transcript-agent")),
+            retryController: testRetryController(delays))
 
         let markdown = try String(
             contentsOf: result.finalSession.noteURL,
@@ -101,6 +103,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             TestCommandTranscriptProcessor.ProcessorError.missingExecutable.errorDescription)
         XCTAssertEqual(manifest.lifecycle, .ready)
         XCTAssertNil(manifest.transcript?.processorID)
+        XCTAssertEqual(delays.values, [])
     }
 
     func testRunKeepsProvisionalNameAndWarnsWhenAgentOmitsTopic() throws {
@@ -223,6 +226,64 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         XCTAssertEqual(manifest.transcript?.processing?.attempts, 2)
         XCTAssertNil(manifest.transcript?.processing?.lastError)
         XCTAssertEqual(try String(contentsOf: countFile, encoding: .utf8), "2")
+    }
+
+    func testRunRetriesTransientCapacityWithBackoffAndPersistsSuccess() throws {
+        let root = try temporaryDirectory("transcription-capacity-retry")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(
+            root: root,
+            start: Date(timeIntervalSince1970: 1_777_003_200),
+            appName: "zoom")
+        try session.createFolder()
+        let processor = CapacityTestTranscriptProcessor(failuresBeforeSuccess: 2)
+        let delays = RetryDelayRecorder()
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: agentConfiguration(),
+            trackTranscriber: testTracks(),
+            processorFactory: RecordingTranscriptProcessorFactory { _ in processor },
+            retryController: testRetryController(delays))
+
+        let manifest = try RecordingManifestStore.load(
+            from: result.finalSession.manifestURL)
+        XCTAssertEqual(result.finalSession.basename, "2026-04-24-capacity-recovered")
+        XCTAssertEqual(result.processorID, "capacity-test")
+        XCTAssertNil(result.processingWarning)
+        XCTAssertEqual(processor.attemptCount, 3)
+        XCTAssertEqual(delays.values, [5, 20])
+        XCTAssertEqual(manifest.transcript?.processing?.attempts, 3)
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
+    }
+
+    func testRunStopsAfterCapacityRetryBudgetIsExhausted() throws {
+        let root = try temporaryDirectory("transcription-capacity-exhausted")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(
+            root: root,
+            start: Date(timeIntervalSince1970: 1_777_003_200),
+            appName: "zoom")
+        try session.createFolder()
+        let processor = CapacityTestTranscriptProcessor(failuresBeforeSuccess: 10)
+        let delays = RetryDelayRecorder()
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: agentConfiguration(),
+            trackTranscriber: testTracks(),
+            processorFactory: RecordingTranscriptProcessorFactory { _ in processor },
+            retryController: testRetryController(delays))
+
+        let manifest = try RecordingManifestStore.load(
+            from: result.finalSession.manifestURL)
+        XCTAssertNil(result.processorID)
+        XCTAssertTrue(result.processingWarning?.contains(
+            "Automatic capacity retries exhausted after 4 attempts.") == true)
+        XCTAssertEqual(processor.attemptCount, 4)
+        XCTAssertEqual(delays.values, [5, 20, 60])
+        XCTAssertEqual(manifest.transcript?.processing?.attempts, 4)
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .failed)
     }
 
     func testRunRepairsContentLossWithoutRetryingAgent() throws {
@@ -477,6 +538,14 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         }
     }
 
+    private func testRetryController(
+        _ recorder: RetryDelayRecorder
+    ) -> TranscriptProcessingRetryController {
+        TranscriptProcessingRetryController(
+            capacityDelays: [5, 20, 60],
+            sleep: recorder.record)
+    }
+
     private func testTracks() -> RecordingTrackTranscriber {
         RecordingTrackTranscriber { _, _ in
             TranscriptionTracks(
@@ -588,5 +657,58 @@ private struct TestCommandTranscriptProcessor: TranscriptProcessing {
         case .failure(let failure):
             throw ProcessorError.invalidOutput(failure)
         }
+    }
+}
+
+private final class CapacityTestTranscriptProcessor: TranscriptProcessing, @unchecked Sendable {
+    let id = "capacity-test"
+    private let lock = NSLock()
+    private var failuresRemaining: Int
+    private var attempts = 0
+
+    init(failuresBeforeSuccess: Int) {
+        failuresRemaining = failuresBeforeSuccess
+    }
+
+    var attemptCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return attempts
+    }
+
+    func process(
+        _ markdown: String,
+        correction: String?
+    ) throws -> TranscriptProcessingResult? {
+        lock.lock()
+        attempts += 1
+        let shouldFail = failuresRemaining > 0
+        if shouldFail { failuresRemaining -= 1 }
+        lock.unlock()
+        if shouldFail {
+            throw KiroCleaner.CleanError.transientCapacity("simulated capacity limit")
+        }
+        return TranscriptProcessingResult(
+            markdown: markdown.replacingOccurrences(
+                of: "## Transcript",
+                with: "## Summary\n\nRecovered after capacity.\n\n## Transcript"),
+            topicSlug: "capacity-recovered")
+    }
+}
+
+private final class RetryDelayRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [TimeInterval] = []
+
+    var values: [TimeInterval] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    func record(_ delay: TimeInterval) {
+        lock.lock()
+        recorded.append(delay)
+        lock.unlock()
     }
 }

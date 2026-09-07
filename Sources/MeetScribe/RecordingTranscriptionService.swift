@@ -47,6 +47,15 @@ struct RecordingTranscriptProcessorFactory: Sendable {
     }
 }
 
+struct TranscriptProcessingRetryController: Sendable {
+    let capacityDelays: [TimeInterval]
+    let sleep: @Sendable (TimeInterval) -> Void
+
+    static let live = TranscriptProcessingRetryController(
+        capacityDelays: [5, 20, 60],
+        sleep: { Thread.sleep(forTimeInterval: $0) })
+}
+
 struct RecordingTranscriptionRunner: Sendable {
     let run: @Sendable (
         _ session: RecordingSession,
@@ -110,6 +119,7 @@ enum RecordingTranscriptionService {
         configuration: RecordingTranscriptionConfiguration,
         trackTranscriber: RecordingTrackTranscriber = .live,
         processorFactory: RecordingTranscriptProcessorFactory = .live,
+        retryController: TranscriptProcessingRetryController = .live,
         finalizer: RecordingFinalizerRunner = .live
     ) throws -> RecordingTranscriptionResult {
         try session.ensureManifest()
@@ -156,7 +166,8 @@ enum RecordingTranscriptionService {
             let outcome = process(
                 markdown,
                 with: processor,
-                startingAttempts: 0)
+                startingAttempts: 0,
+                retryController: retryController)
             finalMarkdown = outcome.markdown
             topicSlug = outcome.topicSlug ?? topicSlug
             processorID = outcome.processorID
@@ -220,6 +231,7 @@ enum RecordingTranscriptionService {
         session: RecordingSession,
         configuration: RecordingTranscriptionConfiguration,
         processorFactory: RecordingTranscriptProcessorFactory = .live,
+        retryController: TranscriptProcessingRetryController = .live,
         finalizer: RecordingFinalizerRunner = .live
     ) throws -> RecordingTranscriptionResult {
         guard let processor = processorFactory.make(configuration.agentConfiguration)
@@ -235,7 +247,8 @@ enum RecordingTranscriptionService {
         let outcome = process(
             markdown,
             with: processor,
-            startingAttempts: transcript.processing?.attempts ?? 0)
+            startingAttempts: transcript.processing?.attempts ?? 0,
+            retryController: retryController)
 
         var finalNote = session.noteURL
         var finalProcessorID = outcome.processorID
@@ -279,19 +292,26 @@ enum RecordingTranscriptionService {
     private static func process(
         _ markdown: String,
         with processor: any TranscriptProcessing,
-        startingAttempts: Int
+        startingAttempts: Int,
+        retryController: TranscriptProcessingRetryController
     ) -> ProcessingOutcome {
         var attempts = startingAttempts
-        let attemptedAt = Date()
-        do {
-            attempts += 1
-            if let result = try processor.process(markdown) {
-                return successOutcome(
-                    result,
-                    processor: processor,
-                    attempts: attempts,
-                    attemptedAt: attemptedAt)
-            }
+        var attemptedAt = Date()
+        let firstAttempt = performProcessingAttempt(
+            markdown,
+            correction: nil,
+            with: processor,
+            attempts: &attempts,
+            attemptedAt: &attemptedAt,
+            retryController: retryController)
+        switch firstAttempt {
+        case .success(let result?):
+            return successOutcome(
+                result,
+                processor: processor,
+                attempts: attempts,
+                attemptedAt: attemptedAt)
+        case .success(nil):
             return ProcessingOutcome(
                 markdown: markdown,
                 metadata: TranscriptProcessingMetadata(
@@ -301,7 +321,7 @@ enum RecordingTranscriptionService {
                     lastAttemptedAt: attemptedAt,
                     lastError: "The transcript agent returned no output."),
                 warning: "The transcript agent returned no output.")
-        } catch let firstError {
+        case .failure(let firstError, let firstCapacityRetries):
             guard let retryable = firstError as? any TranscriptProcessorRetryableError,
                   !retryable.retryInstruction.isEmpty
             else {
@@ -310,27 +330,33 @@ enum RecordingTranscriptionService {
                     processor: processor,
                     attempts: attempts,
                     attemptedAt: attemptedAt,
-                    warning: firstError.localizedDescription)
+                    warning: failureWarning(
+                        firstError,
+                        capacityRetries: firstCapacityRetries))
             }
-            do {
-                attempts += 1
-                if let result = try processor.process(
-                    markdown,
-                    correction: retryable.retryInstruction)
-                {
-                    return successOutcome(
-                        result,
-                        processor: processor,
-                        attempts: attempts,
-                        attemptedAt: attemptedAt)
-                }
+
+            let correctionAttempt = performProcessingAttempt(
+                markdown,
+                correction: retryable.retryInstruction,
+                with: processor,
+                attempts: &attempts,
+                attemptedAt: &attemptedAt,
+                retryController: retryController)
+            switch correctionAttempt {
+            case .success(let result?):
+                return successOutcome(
+                    result,
+                    processor: processor,
+                    attempts: attempts,
+                    attemptedAt: attemptedAt)
+            case .success(nil):
                 return failureOutcome(
                     markdown: markdown,
                     processor: processor,
                     attempts: attempts,
                     attemptedAt: attemptedAt,
                     warning: "The transcript agent returned no output after an automatic retry.")
-            } catch {
+            case .failure(let error, let capacityRetries):
                 return failureOutcome(
                     markdown: markdown,
                     processor: processor,
@@ -338,9 +364,59 @@ enum RecordingTranscriptionService {
                     attemptedAt: attemptedAt,
                     warning: firstError.localizedDescription
                         + " Automatic retry failed: "
-                        + error.localizedDescription)
+                        + failureWarning(
+                            error,
+                            capacityRetries: capacityRetries))
             }
         }
+    }
+
+    private enum ProcessorAttemptOutcome {
+        case success(TranscriptProcessingResult?)
+        case failure(any Error, capacityRetries: Int)
+    }
+
+    private static func performProcessingAttempt(
+        _ markdown: String,
+        correction: String?,
+        with processor: any TranscriptProcessing,
+        attempts: inout Int,
+        attemptedAt: inout Date,
+        retryController: TranscriptProcessingRetryController
+    ) -> ProcessorAttemptOutcome {
+        var capacityRetries = 0
+        while true {
+            attempts += 1
+            attemptedAt = Date()
+            do {
+                return .success(try processor.process(
+                    markdown,
+                    correction: correction))
+            } catch {
+                guard isTransientCapacityFailure(error),
+                      capacityRetries < retryController.capacityDelays.count
+                else {
+                    return .failure(error, capacityRetries: capacityRetries)
+                }
+                retryController.sleep(retryController.capacityDelays[capacityRetries])
+                capacityRetries += 1
+            }
+        }
+    }
+
+    private static func isTransientCapacityFailure(_ error: any Error) -> Bool {
+        (error as? any TranscriptProcessorTransientError)?.isTransientCapacityFailure == true
+    }
+
+    private static func failureWarning(
+        _ error: any Error,
+        capacityRetries: Int
+    ) -> String {
+        guard capacityRetries > 0, isTransientCapacityFailure(error) else {
+            return error.localizedDescription
+        }
+        return error.localizedDescription
+            + " Automatic capacity retries exhausted after \(capacityRetries + 1) attempts."
     }
 
     private static func successOutcome(

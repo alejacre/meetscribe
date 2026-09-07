@@ -78,7 +78,7 @@ flowchart LR
 - Selectable computer-only or computer-plus-microphone capture through ScreenCaptureKit.
 - Locked and verified MLX Whisper model revisions for Apple Silicon.
 - Kiro CLI adapter with stdin transcript delivery, a temporary tool-free agent,
-  automatic session cleanup, and structural output validation.
+  automatic session cleanup, structural output validation, and bounded capacity retries.
 - Git publication with clean-worktree checks, scoped commits, and upstream push.
 - Atomic SFTP publication through `/usr/bin/sftp` and the user's OpenSSH config.
 - Persistent manifests for transcription and publication recovery.

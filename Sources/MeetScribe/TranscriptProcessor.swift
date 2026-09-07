@@ -23,6 +23,10 @@ protocol TranscriptProcessorRetryableError: Error {
     var retryInstruction: String { get }
 }
 
+protocol TranscriptProcessorTransientError: Error {
+    var isTransientCapacityFailure: Bool { get }
+}
+
 enum TranscriptValidationFailure: String, Error, LocalizedError, Sendable {
     case missingSections
     case frontmatterChanged

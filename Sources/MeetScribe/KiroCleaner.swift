@@ -9,11 +9,14 @@ enum KiroCleaner {
         let topicSlug: String
     }
 
-    enum CleanError: Error, LocalizedError, Equatable, TranscriptProcessorRetryableError {
+    enum CleanError: Error, LocalizedError, Equatable,
+        TranscriptProcessorRetryableError, TranscriptProcessorTransientError
+    {
         case unavailable
         case missingTopic
         case invalidOutput(TranscriptValidationFailure)
         case sessionCleanupFailed
+        case transientCapacity(String)
 
         var errorDescription: String? {
             switch self {
@@ -25,6 +28,8 @@ enum KiroCleaner {
                 "Kiro returned an unsafe transcript: \(reason.localizedDescription)"
             case .sessionCleanupFailed:
                 "Kiro processed the transcript, but its temporary local session could not be deleted"
+            case .transientCapacity(let detail):
+                "Kiro is temporarily unavailable: \(detail)"
             }
         }
 
@@ -34,9 +39,14 @@ enum KiroCleaner {
                 "The first line must be the required topic comment."
             case .invalidOutput(let reason):
                 "Correct this validation failure: \(reason.localizedDescription)."
-            case .unavailable, .sessionCleanupFailed:
+            case .unavailable, .sessionCleanupFailed, .transientCapacity:
                 ""
             }
+        }
+
+        var isTransientCapacityFailure: Bool {
+            if case .transientCapacity = self { return true }
+            return false
         }
     }
 
@@ -83,6 +93,9 @@ enum KiroCleaner {
                 binary: bin,
                 workspace: workspace,
                 environment: environment)
+            if let capacityError = capacityError(from: error) {
+                throw capacityError
+            }
             throw error
         }
 
@@ -135,6 +148,45 @@ enum KiroCleaner {
             markdown = String(markdown[..<credits.lowerBound])
         }
         return markdown.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+    }
+
+    static func capacityError(from error: Error) -> CleanError? {
+        guard case SubprocessError.nonZeroExit(_, let stderr) = error else {
+            return nil
+        }
+        let text = stderr.lowercased()
+        let phrases = [
+            "429",
+            "at capacity",
+            "insufficient capacity",
+            "service capacity",
+            "overloaded",
+            "internal server error",
+            "internalserverexception",
+            "rate exceeded",
+            "rate limit",
+            "retry-after",
+            "service unavailable",
+            "serviceunavailable",
+            "temporarily unavailable",
+            "throttl",
+            "too many requests",
+            "toomanyrequests",
+            "try again later",
+            "modelnotready",
+            "model not ready",
+            "request limit exceeded",
+            "requestlimitexceeded",
+        ]
+        let serverCodes = ["500", "502", "503", "504"].contains { code in
+            text.contains("http \(code)")
+                || text.contains("status \(code)")
+                || text.contains("status code \(code)")
+        }
+        guard serverCodes || phrases.contains(where: text.contains) else {
+            return nil
+        }
+        return .transientCapacity(error.localizedDescription)
     }
 
     private static func createAgent(in workspace: URL) throws {

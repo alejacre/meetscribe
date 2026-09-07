@@ -66,3 +66,17 @@ selection remain owned by the user's Kiro installation.
 
 MeetScribe repairs bounded content loss from the raw local transcript and
 rejects output whose structure cannot be restored safely.
+
+## Automatic Capacity Retries
+
+MeetScribe retries Kiro automatically when the CLI reports an explicit transient
+capacity or service condition, including throttling, HTTP 429, overloaded or
+capacity responses, Retry-After, temporary unavailability, and HTTP
+500/502/503/504. It makes at most three retries after 5, 20, and 60 seconds, for
+four total attempts. Every invocation is included in the manifest attempt count.
+
+Authentication, configuration, missing executable, unsafe output, and session
+cleanup failures do not use this backoff. A generic Kiro timeout is also not
+retried because one attempt already lasts up to 5 minutes, or 15 minutes for a
+long transcript. Structural contract failures retain their separate single
+corrective retry.
