@@ -11,9 +11,10 @@ The required first line is:
 <!-- topic: lowercase-topic-slug -->
 ```
 
-It is removed before the note is saved and renames the note. Output without a valid topic
-is rejected, leaving the raw transcript under its provisional application-based name and
-showing a processing warning. The remaining output must:
+It is removed before the note is saved and renames the note. If Kiro omits the
+topic or returns an invalid topic, MeetScribe accepts an otherwise safe cleaned
+transcript and keeps the deterministic local topic derived from the raw Whisper
+text. The remaining output must:
 
 - Preserve YAML frontmatter exactly
 - Add `## Summary` before `## Transcript`
@@ -48,7 +49,8 @@ restores only the affected turn bodies from the raw local transcript and runs
 the complete validation again. This deterministic repair is local and does not
 send the transcript to the agent a second time. Structurally unsafe or
 excessively expanded output is still rejected; after one failed corrective
-retry, MeetScribe keeps the raw local transcript and reports the failure.
+retry, MeetScribe keeps the raw local transcript and reports the failure. A
+missing topic alone does not trigger another Kiro request.
 
 ## Kiro CLI Adapter
 

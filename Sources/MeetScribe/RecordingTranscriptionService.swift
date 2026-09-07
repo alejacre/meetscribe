@@ -175,9 +175,11 @@ enum RecordingTranscriptionService {
             processingWarning = outcome.warning
         }
 
-        if let topicSlug {
+        if topicSlug != nil || processorID != nil {
             do {
-                finalNote = try finalizer.move(session, topicSlug)
+                if let topicSlug {
+                    finalNote = try finalizer.move(session, topicSlug)
+                }
                 try finalMarkdown.write(
                     to: finalNote,
                     atomically: true,
@@ -254,9 +256,11 @@ enum RecordingTranscriptionService {
         var finalProcessorID = outcome.processorID
         var processingMetadata = outcome.metadata
         var processingWarning = outcome.warning
-        if let topicSlug = outcome.topicSlug, outcome.processorID != nil {
+        if outcome.processorID != nil {
             do {
-                finalNote = try finalizer.move(session, topicSlug)
+                if let topicSlug = outcome.topicSlug {
+                    finalNote = try finalizer.move(session, topicSlug)
+                }
                 try outcome.markdown.write(
                     to: finalNote,
                     atomically: true,

@@ -6,14 +6,13 @@ enum KiroCleaner {
 
     struct Result {
         let markdown: String
-        let topicSlug: String
+        let topicSlug: String?
     }
 
     enum CleanError: Error, LocalizedError, Equatable,
         TranscriptProcessorRetryableError, TranscriptProcessorTransientError
     {
         case unavailable
-        case missingTopic
         case invalidOutput(TranscriptValidationFailure)
         case sessionCleanupFailed
         case transientCapacity(String)
@@ -22,8 +21,6 @@ enum KiroCleaner {
             switch self {
             case .unavailable:
                 "Kiro CLI is configured, but the `kiro-cli` executable is unavailable"
-            case .missingTopic:
-                "Kiro returned a transcript without the required topic name"
             case .invalidOutput(let reason):
                 "Kiro returned an unsafe transcript: \(reason.localizedDescription)"
             case .sessionCleanupFailed:
@@ -35,8 +32,6 @@ enum KiroCleaner {
 
         var retryInstruction: String {
             switch self {
-            case .missingTopic:
-                "The first line must be the required topic comment."
             case .invalidOutput(let reason):
                 "Correct this validation failure: \(reason.localizedDescription)."
             case .unavailable, .sessionCleanupFailed, .transientCapacity:
@@ -110,7 +105,6 @@ enum KiroCleaner {
 
         let output = extractMarkdown(from: raw)
         let (slug, body) = TranscriptProcessorSupport.extractTopic(output)
-        guard let slug else { throw CleanError.missingTopic }
         switch TranscriptProcessorSupport.safeProcessedTranscript(
             original: markdown,
             processed: body)
@@ -127,6 +121,14 @@ enum KiroCleaner {
             of: #"\u001B\[[0-?]*[ -/]*[@-~]"#,
             with: "",
             options: .regularExpression)
+        plain = plain.replacingOccurrences(of: "\r\n", with: "\n")
+        plain = plain.replacingOccurrences(of: "\r", with: "\n")
+        // Kiro prefixes the first rendered Markdown line with its terminal
+        // prompt. Remove it only before a topic marker or frontmatter rule.
+        plain = plain.replacingOccurrences(
+            of: #"(?m)^>\s+(?=(?:<!-- topic:|[━─]{3,}\s*$))"#,
+            with: "",
+            options: .regularExpression)
         // Kiro's non-interactive terminal renderer consumes Markdown syntax:
         // horizontal rules become box-drawing lines and bold speaker labels lose
         // their asterisks. Restore the constrained syntax required by the shared
@@ -139,7 +141,13 @@ enum KiroCleaner {
             of: #"(?m)^(\[\d{2}:\d{2}:\d{2}\])\s+(Me|Them):"#,
             with: "$1 **$2:**",
             options: .regularExpression)
-        guard let start = plain.range(of: "<!-- topic:") else { return plain }
+        let start = plain.range(
+                of: #"(?m)^[ \t]*<!-- topic:[^\n]*-->[ \t]*$"#,
+                options: .regularExpression)
+            ?? plain.range(
+                of: #"(?m)^---[ \t]*$"#,
+                options: .regularExpression)
+        guard let start else { return plain }
         var markdown = String(plain[start.lowerBound...])
         if let credits = markdown.range(
             of: #"\n\s*▸ Credits:"#,

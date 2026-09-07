@@ -2,7 +2,7 @@ import Foundation
 
 struct TranscriptProcessingResult: Sendable {
     let markdown: String
-    let topicSlug: String
+    let topicSlug: String?
 }
 
 protocol TranscriptProcessing: Sendable {

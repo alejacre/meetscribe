@@ -101,6 +101,20 @@ final class TranscriptProcessorTests: XCTestCase {
             "kiro-cli")
     }
 
+    func testInvalidTopicIsDiscardedWithoutRejectingSafeBody() {
+        let output = processedTranscript().replacingOccurrences(
+            of: "<!-- topic: planning -->",
+            with: "<!-- topic: one-two-three-four -->")
+
+        let (topic, body) = TranscriptProcessorSupport.extractTopic(output)
+
+        XCTAssertNil(topic)
+        XCTAssertTrue(TranscriptProcessorSupport.structurallyValid(
+            original: originalTranscript(),
+            processed: body))
+        XCTAssertFalse(body.contains("<!-- topic:"))
+    }
+
     private func originalTranscript() -> String {
         transcript("[00:00:01] **Me:** um hello")
     }

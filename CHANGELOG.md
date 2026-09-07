@@ -30,6 +30,7 @@ The project follows semantic versioning once public releases begin.
 
 ### Fixed
 
+- Safe Kiro cleanup no longer fails or retries when the model omits a topic name
 - Subprocess completion no longer waits indefinitely when a descendant retains an output pipe
 - Meeting-probe failures no longer masquerade as meeting-end events
 - Transcript-agent validation rejects substantial partial transcript loss
