@@ -24,6 +24,6 @@ The maintainer will acknowledge a complete report when it is reviewed, coordinat
 
 - Local recordings and manifests use owner-only filesystem permissions.
 - Agent and destination features are opt-in.
-- Custom agents execute as the current macOS user and should be treated as trusted local software.
+- Kiro CLI executes as the current macOS user and should be treated as trusted local software.
 - SFTP authentication is delegated to OpenSSH; MeetScribe does not store private keys or passwords.
 - A selected Git repository and its configured hooks are trusted code execution boundaries.

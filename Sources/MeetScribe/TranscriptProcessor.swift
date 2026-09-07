@@ -337,23 +337,6 @@ enum TranscriptProcessorSupport {
     }
 }
 
-struct ClaudeCodeTranscriptProcessor: TranscriptProcessing {
-    let id = "claude-code"
-
-    func process(
-        _ markdown: String,
-        correction: String?
-    ) throws -> TranscriptProcessingResult? {
-        guard let result = try ClaudeCleaner.clean(
-            markdown,
-            correction: correction)
-        else { return nil }
-        return TranscriptProcessingResult(
-            markdown: result.markdown,
-            topicSlug: result.topicSlug)
-    }
-}
-
 struct KiroCLITranscriptProcessor: TranscriptProcessing {
     let id = "kiro-cli"
 
@@ -371,102 +354,13 @@ struct KiroCLITranscriptProcessor: TranscriptProcessing {
     }
 }
 
-struct CommandTranscriptProcessor: TranscriptProcessing {
-    let id = "custom-command"
-    let configuration: AgentConfiguration
-
-    enum ProcessorError: Error, LocalizedError, Equatable, TranscriptProcessorRetryableError {
-        case missingExecutable
-        case missingTopic
-        case invalidOutput(TranscriptValidationFailure)
-
-        var errorDescription: String? {
-            switch self {
-            case .missingExecutable:
-                "Choose an executable for the custom transcript agent."
-            case .missingTopic:
-                "The custom transcript agent returned a transcript without the required topic name."
-            case .invalidOutput(let reason):
-                "The custom transcript agent returned unsafe Markdown: \(reason.localizedDescription)."
-            }
-        }
-
-        var retryInstruction: String {
-            switch self {
-            case .missingTopic:
-                "The first line must be the required topic comment."
-            case .invalidOutput(let reason):
-                "Correct this validation failure: \(reason.localizedDescription)."
-            case .missingExecutable:
-                ""
-            }
-        }
-    }
-
-    func process(
-        _ markdown: String,
-        correction: String?
-    ) throws -> TranscriptProcessingResult? {
-        let executable = (configuration.customExecutable as NSString).expandingTildeInPath
-        guard executable.hasPrefix("/"),
-              FileManager.default.isExecutableFile(atPath: executable)
-        else {
-            throw ProcessorError.missingExecutable
-        }
-
-        var replacedPrompt = false
-        var arguments = configuration.customArguments.map { argument in
-            guard argument.contains("{prompt}") else { return argument }
-            replacedPrompt = true
-            return argument.replacingOccurrences(
-                of: "{prompt}",
-                with: configuration.customPrompt)
-        }
-        if !replacedPrompt {
-            arguments.append(configuration.customPrompt)
-        }
-        if let correction {
-            arguments.append(
-                "Your previous output was rejected. \(correction) Regenerate the complete Markdown.")
-        }
-
-        let output = try Subprocess.run(
-            executable,
-            arguments,
-            stdin: markdown,
-            timeout: TranscriptProcessorSupport.timeout(for: markdown),
-            environment: configuration.inheritEnvironment
-                ? ProcessInfo.processInfo.environment
-                : Subprocess.restrictedEnvironment)
-        let (slug, body) = TranscriptProcessorSupport.extractTopic(output)
-        guard let slug else {
-            throw ProcessorError.missingTopic
-        }
-        let safeBody: String
-        switch TranscriptProcessorSupport.safeProcessedTranscript(
-            original: markdown,
-            processed: body)
-        {
-        case .success(let repaired):
-            safeBody = repaired
-        case .failure(let failure):
-            throw ProcessorError.invalidOutput(failure)
-        }
-        return TranscriptProcessingResult(markdown: safeBody, topicSlug: slug)
-    }
-}
-
 enum TranscriptProcessorFactory {
     static func make(configuration: AgentConfiguration) -> (any TranscriptProcessing)? {
         switch configuration.provider {
         case .disabled:
             nil
-        case .claudeCode:
-            ClaudeCodeTranscriptProcessor()
         case .kiroCLI:
             KiroCLITranscriptProcessor()
-        case .customCommand:
-            CommandTranscriptProcessor(configuration: configuration)
         }
     }
 }

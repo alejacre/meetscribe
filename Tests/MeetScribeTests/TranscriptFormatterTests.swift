@@ -11,7 +11,7 @@ final class TranscriptFormatterTests: XCTestCase {
         let system = [seg(0, 4, "Hi everyone."), seg(9, 12, "Yes, loud and clear.")]
         let md = TranscriptFormatter.format(mic: mic, system: system,
                                             header: .init(date: "2026-07-13 15:30", app: "zoom",
-                                                          duration: "00:12", model: "turbo", cleanedByClaude: false))
+                                                          duration: "00:12", model: "turbo"))
         let lines = md.split(separator: "\n").map(String.init)
         let themFirst = lines.firstIndex { $0.contains("**Them:** Hi everyone.") }!
         let me = lines.firstIndex { $0.contains("**Me:** Hola, ¿me oís?") }!
@@ -22,14 +22,14 @@ final class TranscriptFormatterTests: XCTestCase {
 
     func testTimestampFormat() {
         let md = TranscriptFormatter.format(mic: [seg(3661, 3663, "one hour in")], system: [],
-                                            header: .init(date: "d", app: "a", duration: "x", model: "m", cleanedByClaude: false))
+                                            header: .init(date: "d", app: "a", duration: "x", model: "m"))
         XCTAssertTrue(md.contains("[01:01:01] **Me:** one hour in"))
     }
 
     func testConsecutiveSameSpeakerSegmentsMergeWithinPause() {
         let mic = [seg(0, 2, "First part."), seg(2.5, 4, "same thought."), seg(10, 11, "New thought.")]
         let md = TranscriptFormatter.format(mic: mic, system: [],
-                                            header: .init(date: "d", app: "a", duration: "x", model: "m", cleanedByClaude: false))
+                                            header: .init(date: "d", app: "a", duration: "x", model: "m"))
         XCTAssertTrue(md.contains("**Me:** First part. same thought."))
         XCTAssertTrue(md.contains("[00:00:10] **Me:** New thought."))
     }
@@ -37,7 +37,7 @@ final class TranscriptFormatterTests: XCTestCase {
     func testHeader() {
         let md = TranscriptFormatter.format(mic: [], system: [],
                                             header: .init(date: "2026-07-13", app: "zoom",
-                                                          duration: "45:02", model: "turbo", cleanedByClaude: false))
+                                                          duration: "45:02", model: "turbo"))
         // YAML frontmatter matching the vault's meeting-note convention.
         XCTAssertTrue(md.hasPrefix("---\ndate: 2026-07-13\n"))
         XCTAssertTrue(md.contains("tags: [meeting, transcript]"))
@@ -97,9 +97,9 @@ final class TranscriptFormatterTests: XCTestCase {
 
     func testMarkProcessedPatchesHeaderLine() {
         let md = TranscriptFormatter.format(mic: [], system: [],
-                                            header: .init(date: "d", app: "a", duration: "x", model: "m", cleanedByClaude: false))
-        let patched = TranscriptFormatter.markProcessed(md, by: "claude-code")
-        XCTAssertTrue(patched.contains("cleaned=true, processor=claude-code -->"))
+                                            header: .init(date: "d", app: "a", duration: "x", model: "m"))
+        let patched = TranscriptFormatter.markProcessed(md, by: "kiro-cli")
+        XCTAssertTrue(patched.contains("cleaned=true, processor=kiro-cli -->"))
         XCTAssertFalse(patched.contains("cleaned=false"))
     }
 
@@ -199,7 +199,7 @@ final class TranscriptFormatterTests: XCTestCase {
     func testEmptySegmentsSkipped() {
         let mic = [seg(0, 1, "   "), seg(2, 3, "real")]
         let md = TranscriptFormatter.format(mic: mic, system: [],
-                                            header: .init(date: "d", app: "a", duration: "x", model: "m", cleanedByClaude: false))
+                                            header: .init(date: "d", app: "a", duration: "x", model: "m"))
         XCTAssertFalse(md.contains("[00:00:00]"))
         XCTAssertTrue(md.contains("**Me:** real"))
     }

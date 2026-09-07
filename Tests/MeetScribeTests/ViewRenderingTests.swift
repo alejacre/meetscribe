@@ -32,27 +32,7 @@ final class ViewRenderingTests: XCTestCase {
             configurationError: "Configuration failed"))
 
         evaluate(AgentSettingsPane(settings: settings, configuration: .disabled, loaded: true))
-        evaluate(AgentSettingsPane(settings: settings, configuration: .claudeCode, loaded: true))
         evaluate(AgentSettingsPane(settings: settings, configuration: .kiroCLI, loaded: true))
-        evaluate(AgentSettingsPane(
-            settings: settings,
-            configuration: AgentConfiguration(
-                provider: .customCommand,
-                customExecutable: "/usr/bin/cat",
-                customArguments: ["--prompt={prompt}"],
-                customPrompt: "Clean",
-                inheritEnvironment: false),
-            argumentsText: "--prompt={prompt}",
-            loaded: true))
-        evaluate(AgentSettingsPane(
-            settings: settings,
-            configuration: AgentConfiguration(
-                provider: .customCommand,
-                customExecutable: "/usr/bin/cat",
-                customArguments: [],
-                customPrompt: "Clean",
-                inheritEnvironment: true),
-            loaded: true))
 
         let customRule = MeetingRule(
             bundleID: "dev.example.meeting",
@@ -230,15 +210,10 @@ final class ViewRenderingTests: XCTestCase {
 
         model.step = SetupStep.cleanup
         for found in [nil, true, false] as [Bool?] {
-            model.claudeFound = found
             model.kiroFound = found
             model.agentProvider = found == true ? .kiroCLI : .disabled
             evaluate(SetupView(model: model))
         }
-        model.agentProvider = .claudeCode
-        evaluate(SetupView(model: model))
-        model.agentProvider = .customCommand
-        evaluate(SetupView(model: model))
 
         model.step = SetupStep.done
         evaluate(SetupView(model: model))

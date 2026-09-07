@@ -76,15 +76,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             start: Date(),
             appName: nil)
         try session.createFolder()
-        let configuration = RecordingTranscriptionConfiguration(
-            mlxWhisperPath: "/unused",
-            whisperModel: "test/model",
-            agentConfiguration: AgentConfiguration(
-                provider: .customCommand,
-                customExecutable: "/missing/transcript-agent",
-                customArguments: [],
-                customPrompt: "",
-                inheritEnvironment: false))
+        let configuration = agentConfiguration()
         let tracks = RecordingTrackTranscriber { _, _ in
             TranscriptionTracks(
                 mic: [WhisperSegment(start: 0, end: 1, text: "Raw words")],
@@ -94,7 +86,9 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         let result = try RecordingTranscriptionService.run(
             session: session,
             configuration: configuration,
-            trackTranscriber: tracks)
+            trackTranscriber: tracks,
+            processorFactory: testProcessorFactory(
+                executable: URL(fileURLWithPath: "/missing/transcript-agent")))
 
         let markdown = try String(
             contentsOf: result.finalSession.noteURL,
@@ -104,7 +98,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         XCTAssertTrue(markdown.contains("Raw words"))
         XCTAssertEqual(
             result.processingWarning,
-            CommandTranscriptProcessor.ProcessorError.missingExecutable.errorDescription)
+            TestCommandTranscriptProcessor.ProcessorError.missingExecutable.errorDescription)
         XCTAssertEqual(manifest.lifecycle, .ready)
         XCTAssertNil(manifest.transcript?.processorID)
     }
@@ -139,15 +133,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             start: Date(timeIntervalSince1970: 1_777_003_200),
             appName: "zoom")
         try session.createFolder()
-        let configuration = RecordingTranscriptionConfiguration(
-            mlxWhisperPath: "/unused",
-            whisperModel: "test/model",
-            agentConfiguration: AgentConfiguration(
-                provider: .customCommand,
-                customExecutable: executable.path,
-                customArguments: [],
-                customPrompt: "",
-                inheritEnvironment: false))
+        let configuration = agentConfiguration()
         let tracks = RecordingTrackTranscriber { _, _ in
             TranscriptionTracks(
                 mic: [WhisperSegment(start: 0, end: 1, text: "Raw words")],
@@ -157,7 +143,8 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         let result = try RecordingTranscriptionService.run(
             session: session,
             configuration: configuration,
-            trackTranscriber: tracks)
+            trackTranscriber: tracks,
+            processorFactory: testProcessorFactory(executable: executable))
 
         let markdown = try String(
             contentsOf: result.finalSession.noteURL,
@@ -167,9 +154,9 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         XCTAssertEqual(result.finalSession.basename, "2026-04-24-raw-words")
         XCTAssertEqual(
             result.processingWarning,
-            CommandTranscriptProcessor.ProcessorError.missingTopic.errorDescription!
+            TestCommandTranscriptProcessor.ProcessorError.missingTopic.errorDescription!
                 + " Automatic retry failed: "
-                + CommandTranscriptProcessor.ProcessorError.missingTopic.errorDescription!)
+                + TestCommandTranscriptProcessor.ProcessorError.missingTopic.errorDescription!)
         XCTAssertTrue(markdown.contains("Raw words"))
         XCTAssertFalse(markdown.contains("## Summary"))
         XCTAssertNil(manifest.transcript?.processorID)
@@ -223,13 +210,14 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
 
         let result = try RecordingTranscriptionService.run(
             session: session,
-            configuration: agentConfiguration(executable: executable),
-            trackTranscriber: testTracks())
+            configuration: agentConfiguration(),
+            trackTranscriber: testTracks(),
+            processorFactory: testProcessorFactory(executable: executable))
 
         let manifest = try RecordingManifestStore.load(
             from: result.finalSession.manifestURL)
         XCTAssertEqual(result.finalSession.basename, "2026-04-24-recovered-topic")
-        XCTAssertEqual(result.processorID, "custom-command")
+        XCTAssertEqual(result.processorID, "test-command")
         XCTAssertNil(result.processingWarning)
         XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
         XCTAssertEqual(manifest.transcript?.processing?.attempts, 2)
@@ -290,8 +278,9 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
 
         let result = try RecordingTranscriptionService.run(
             session: session,
-            configuration: agentConfiguration(executable: executable),
-            trackTranscriber: tracks)
+            configuration: agentConfiguration(),
+            trackTranscriber: tracks,
+            processorFactory: testProcessorFactory(executable: executable))
 
         let markdown = try String(
             contentsOf: result.finalSession.noteURL,
@@ -299,7 +288,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         let manifest = try RecordingManifestStore.load(
             from: result.finalSession.manifestURL)
         XCTAssertEqual(result.finalSession.basename, "2026-04-24-recovered-content")
-        XCTAssertEqual(result.processorID, "custom-command")
+        XCTAssertEqual(result.processorID, "test-command")
         XCTAssertNil(result.processingWarning)
         XCTAssertTrue(markdown.contains("[00:00:00] **Me:** \(originalTurn)"))
         XCTAssertTrue(markdown.contains("## Summary"))
@@ -325,8 +314,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
                 date: "2026-04-24",
                 app: "zoom",
                 duration: "00:00:01",
-                model: "test/model",
-                cleanedByClaude: false))
+                model: "test/model"))
         try rawMarkdown.write(
             to: session.noteURL,
             atomically: true,
@@ -339,7 +327,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
                 completedAt: Date(),
                 model: "test/model",
                 processing: TranscriptProcessingMetadata(
-                    processorID: "custom-command",
+                    processorID: "test-command",
                     phase: .failed,
                     attempts: 2,
                     lastAttemptedAt: Date(),
@@ -348,12 +336,13 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
 
         let result = try RecordingTranscriptionService.retryProcessing(
             session: session,
-            configuration: agentConfiguration(executable: executable))
+            configuration: agentConfiguration(),
+            processorFactory: testProcessorFactory(executable: executable))
 
         let manifest = try RecordingManifestStore.load(
             from: result.finalSession.manifestURL)
         XCTAssertEqual(result.finalSession.basename, "2026-04-24-planning")
-        XCTAssertEqual(result.processorID, "custom-command")
+        XCTAssertEqual(result.processorID, "test-command")
         XCTAssertEqual(manifest.transcript?.processing?.attempts, 3)
         XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
         XCTAssertEqual(try Data(contentsOf: result.finalSession.transcriptJSON), rawJSON)
@@ -420,7 +409,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             start: Date(timeIntervalSince1970: 1_777_003_200),
             appName: "zoom")
         try session.createFolder()
-        let configuration = agentConfiguration(executable: executable)
+        let configuration = agentConfiguration()
         let tracks = testTracks()
         let finalizer = RecordingFinalizerRunner { _, _ in
             throw TestError.renameFailed
@@ -430,6 +419,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             session: session,
             configuration: configuration,
             trackTranscriber: tracks,
+            processorFactory: testProcessorFactory(executable: executable),
             finalizer: finalizer)
 
         let markdown = try String(contentsOf: session.noteURL, encoding: .utf8)
@@ -455,8 +445,9 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
 
         let result = try RecordingTranscriptionService.run(
             session: session,
-            configuration: agentConfiguration(executable: executable),
-            trackTranscriber: testTracks())
+            configuration: agentConfiguration(),
+            trackTranscriber: testTracks(),
+            processorFactory: testProcessorFactory(executable: executable))
 
         let markdown = try String(
             contentsOf: result.finalSession.noteURL,
@@ -465,22 +456,25 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             from: result.finalSession.manifestURL)
         XCTAssertEqual(result.finalSession.basename, "2026-04-24-planning")
         XCTAssertTrue(markdown.contains("## Summary"))
-        XCTAssertTrue(markdown.contains("cleaned=true, processor=custom-command"))
-        XCTAssertEqual(result.processorID, "custom-command")
-        XCTAssertEqual(manifest.transcript?.processorID, "custom-command")
+        XCTAssertTrue(markdown.contains("cleaned=true, processor=test-command"))
+        XCTAssertEqual(result.processorID, "test-command")
+        XCTAssertEqual(manifest.transcript?.processorID, "test-command")
         XCTAssertFalse(FileManager.default.fileExists(atPath: session.noteURL.path))
     }
 
-    private func agentConfiguration(executable: URL) -> RecordingTranscriptionConfiguration {
+    private func agentConfiguration() -> RecordingTranscriptionConfiguration {
         RecordingTranscriptionConfiguration(
             mlxWhisperPath: "/unused",
             whisperModel: "test/model",
-            agentConfiguration: AgentConfiguration(
-                provider: .customCommand,
-                customExecutable: executable.path,
-                customArguments: [],
-                customPrompt: "",
-                inheritEnvironment: false))
+            agentConfiguration: .kiroCLI)
+    }
+
+    private func testProcessorFactory(
+        executable: URL
+    ) -> RecordingTranscriptProcessorFactory {
+        RecordingTranscriptProcessorFactory { _ in
+            TestCommandTranscriptProcessor(executable: executable)
+        }
     }
 
     private func testTracks() -> RecordingTrackTranscriber {
@@ -532,6 +526,67 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
 
         var errorDescription: String? {
             "rename failed"
+        }
+    }
+}
+
+private struct TestCommandTranscriptProcessor: TranscriptProcessing {
+    let id = "test-command"
+    let executable: URL
+
+    enum ProcessorError: Error, LocalizedError, Equatable, TranscriptProcessorRetryableError {
+        case missingExecutable
+        case missingTopic
+        case invalidOutput(TranscriptValidationFailure)
+
+        var errorDescription: String? {
+            switch self {
+            case .missingExecutable:
+                "The test transcript processor is unavailable."
+            case .missingTopic:
+                "The test transcript processor omitted the topic name."
+            case .invalidOutput(let failure):
+                "The test transcript processor returned unsafe Markdown: \(failure.localizedDescription)."
+            }
+        }
+
+        var retryInstruction: String {
+            switch self {
+            case .missingTopic:
+                "Add the required topic comment."
+            case .invalidOutput(let failure):
+                "Correct this validation failure: \(failure.localizedDescription)."
+            case .missingExecutable:
+                ""
+            }
+        }
+    }
+
+    func process(
+        _ markdown: String,
+        correction: String?
+    ) throws -> TranscriptProcessingResult? {
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw ProcessorError.missingExecutable
+        }
+        let output = try Subprocess.run(
+            executable.path,
+            correction.map { [$0] } ?? [],
+            stdin: markdown,
+            timeout: TranscriptProcessorSupport.timeout(for: markdown),
+            environment: Subprocess.restrictedEnvironment)
+        let (slug, body) = TranscriptProcessorSupport.extractTopic(output)
+        guard let slug else { throw ProcessorError.missingTopic }
+        switch TranscriptProcessorSupport.safeProcessedTranscript(
+            original: markdown,
+            processed: body)
+        {
+        case .success(let repaired):
+            return TranscriptProcessingResult(
+                markdown: repaired,
+                topicSlug: slug)
+        case .failure(let failure):
+            throw ProcessorError.invalidOutput(failure)
         }
     }
 }

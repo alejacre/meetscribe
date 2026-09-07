@@ -113,6 +113,48 @@ final class KiroCleanerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: workspace))
     }
 
+    func testCleanRestoresSourceTurnWhenKiroDropsContent() throws {
+        let root = try temporaryDirectory("kiro-content-repair")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("fake-kiro")
+        let context = "We confirmed staffing timing support readiness dependencies risks customer "
+            + "communications approvals metrics dashboards escalation training operations ownership "
+            + "launch migration rollback monitoring testing documentation release planning review cadence."
+        let originalTurn = "We reviewed the launch plan customer migration rollback monitoring "
+            + "and ownership."
+        let processed = processedTranscript("""
+        [00:00:01] **Me:** We reviewed the launch plan.
+        [00:00:02] **Them:** \(context)
+        """)
+        let script = """
+            #!/bin/sh
+            case " $* " in
+              *" --list-sessions "*)
+                printf '[{"sessions":[{"sessionId":"temporary-session"}]}]'
+                exit 0
+                ;;
+              *" --delete-session "*)
+                exit 0
+                ;;
+            esac
+            cat <<'MEETSCRIBE_OUTPUT'
+            \(processed)
+            MEETSCRIBE_OUTPUT
+            """
+        try makeExecutable(script, at: executable)
+
+        let result = try XCTUnwrap(KiroCleaner.clean(
+            originalTranscript("""
+            [00:00:01] **Me:** \(originalTurn)
+            [00:00:02] **Them:** \(context)
+            """),
+            binary: executable.path))
+
+        XCTAssertEqual(result.topicSlug, "planning")
+        XCTAssertTrue(result.markdown.contains("[00:00:01] **Me:** \(originalTurn)"))
+        XCTAssertTrue(result.markdown.contains("## Summary"))
+    }
+
     func testConfiguredMissingBinaryFailsExplicitly() {
         XCTAssertThrowsError(
             try KiroCleaner.clean(originalTranscript(), binary: "/missing/kiro-cli")
@@ -153,6 +195,10 @@ final class KiroCleanerTests: XCTestCase {
     }
 
     private func originalTranscript() -> String {
+        originalTranscript("[00:00:01] **Me:** um hello")
+    }
+
+    private func originalTranscript(_ body: String) -> String {
         """
         ---
         date: 2026-08-20
@@ -162,13 +208,17 @@ final class KiroCleanerTests: XCTestCase {
 
         ## Transcript
 
-        [00:00:01] **Me:** um hello
+        \(body)
 
         <!-- meetscribe: app=manual, duration=00:00:02, model=test, cleaned=false, processor=none -->
         """
     }
 
     private func processedTranscript() -> String {
+        processedTranscript("[00:00:01] **Me:** Hello.")
+    }
+
+    private func processedTranscript(_ body: String) -> String {
         """
         <!-- topic: planning -->
         ---
@@ -183,7 +233,7 @@ final class KiroCleanerTests: XCTestCase {
 
         ## Transcript
 
-        [00:00:01] **Me:** Hello.
+        \(body)
 
         <!-- meetscribe: app=manual, duration=00:00:02, model=test, cleaned=false, processor=none -->
         """

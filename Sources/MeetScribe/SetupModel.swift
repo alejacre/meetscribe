@@ -82,7 +82,6 @@ final class SetupModel: ObservableObject {
 
     // Output + cleanup
     @Published var outputPath: String
-    @Published var claudeFound: Bool?        // nil = not yet checked
     @Published var kiroFound: Bool?          // nil = not yet checked
     @Published var agentProvider: AgentProviderKind
 
@@ -333,14 +332,9 @@ final class SetupModel: ObservableObject {
 
     func checkAgents() async {
         let dependencies = dependencies
-        async let claude = Task.detached(priority: .utility) {
-            dependencies.findTool("claude") != nil
-        }.value
-        async let kiro = Task.detached(priority: .utility) {
+        kiroFound = await Task.detached(priority: .utility) {
             dependencies.findTool("kiro-cli") != nil
         }.value
-        claudeFound = await claude
-        kiroFound = await kiro
     }
 
     func setAgentProvider(_ provider: AgentProviderKind) {

@@ -39,6 +39,14 @@ struct RecordingTrackTranscriber: Sendable {
     }
 }
 
+struct RecordingTranscriptProcessorFactory: Sendable {
+    let make: @Sendable (AgentConfiguration) -> (any TranscriptProcessing)?
+
+    static let live = RecordingTranscriptProcessorFactory {
+        TranscriptProcessorFactory.make(configuration: $0)
+    }
+}
+
 struct RecordingTranscriptionRunner: Sendable {
     let run: @Sendable (
         _ session: RecordingSession,
@@ -101,6 +109,7 @@ enum RecordingTranscriptionService {
         session: RecordingSession,
         configuration: RecordingTranscriptionConfiguration,
         trackTranscriber: RecordingTrackTranscriber = .live,
+        processorFactory: RecordingTranscriptProcessorFactory = .live,
         finalizer: RecordingFinalizerRunner = .live
     ) throws -> RecordingTranscriptionResult {
         try session.ensureManifest()
@@ -127,8 +136,7 @@ enum RecordingTranscriptionService {
                 date: RecordingSession.headerDateFormatter.string(from: session.start),
                 app: appLabel.isEmpty ? "manual" : appLabel,
                 duration: TranscriptFormatter.hms(duration),
-                model: configuration.whisperModel,
-                cleanedByClaude: false))
+                model: configuration.whisperModel))
         try markdown.write(
             to: session.transcriptMD,
             atomically: true,
@@ -143,8 +151,7 @@ enum RecordingTranscriptionService {
         var processingWarning: String?
         var processorID: String?
         var processingMetadata: TranscriptProcessingMetadata?
-        if let processor = TranscriptProcessorFactory.make(
-            configuration: configuration.agentConfiguration)
+        if let processor = processorFactory.make(configuration.agentConfiguration)
         {
             let outcome = process(
                 markdown,
@@ -212,10 +219,10 @@ enum RecordingTranscriptionService {
     static func retryProcessing(
         session: RecordingSession,
         configuration: RecordingTranscriptionConfiguration,
+        processorFactory: RecordingTranscriptProcessorFactory = .live,
         finalizer: RecordingFinalizerRunner = .live
     ) throws -> RecordingTranscriptionResult {
-        guard let processor = TranscriptProcessorFactory.make(
-            configuration: configuration.agentConfiguration)
+        guard let processor = processorFactory.make(configuration.agentConfiguration)
         else { throw ProcessingError.agentDisabled }
         let manifest = try RecordingManifestStore.load(from: session.manifestURL)
         guard let transcript = manifest.transcript else {

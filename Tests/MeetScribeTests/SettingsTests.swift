@@ -47,7 +47,7 @@ final class SettingsTests: XCTestCase {
         let s = Settings(defaults: defaults)
         XCTAssertEqual(s.outputFolder.path, NSHomeDirectory() + "/Recordings")
         XCTAssertEqual(s.whisperModel, "mlx-community/whisper-large-v3-turbo")
-        XCTAssertFalse(s.claudeCleanupEnabled)
+        XCTAssertEqual(s.agentConfiguration, .disabled)
         XCTAssertFalse(s.screenPermissionRequested)
         XCTAssertTrue(s.mlxWhisperPath.hasSuffix("mlx_whisper"))
         XCTAssertEqual(s.retentionConfiguration, RetentionConfiguration())
@@ -57,12 +57,12 @@ final class SettingsTests: XCTestCase {
     func testPersistence() {
         var s = Settings(defaults: defaults)
         s.outputFolder = URL(fileURLWithPath: "/tmp/recs")
-        s.claudeCleanupEnabled = true
+        s.agentConfiguration = .kiroCLI
         s.screenPermissionRequested = true
         s.recordingAudioMode = .systemOnly
         let s2 = Settings(defaults: defaults)
         XCTAssertEqual(s2.outputFolder.path, "/tmp/recs")
-        XCTAssertTrue(s2.claudeCleanupEnabled)
+        XCTAssertEqual(s2.agentConfiguration, .kiroCLI)
         XCTAssertTrue(s2.screenPermissionRequested)
         XCTAssertEqual(s2.recordingAudioMode, .systemOnly)
     }
@@ -91,12 +91,38 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(Settings(defaults: defaults).setupCompleted)
     }
 
-    func testMigratesLegacyClaudeToggle() {
+    func testMigratesLegacyClaudeToggleToKiro() throws {
         defaults.set(true, forKey: "claudeCleanupEnabled")
 
         let settings = Settings(defaults: defaults)
 
-        XCTAssertEqual(settings.agentConfiguration, .claudeCode)
+        XCTAssertEqual(settings.agentConfiguration, .kiroCLI)
+        XCTAssertNil(defaults.object(forKey: "claudeCleanupEnabled"))
+        let canonical = try XCTUnwrap(defaults.data(forKey: "agentConfiguration.v1"))
+        XCTAssertTrue(String(decoding: canonical, as: UTF8.self).contains("kiroCLI"))
+    }
+
+    func testMigratesRemovedAgentProvidersToKiro() throws {
+        for legacyProvider in ["claudeCode", "customCommand"] {
+            let legacy = Data("""
+            {
+              "provider": "\(legacyProvider)",
+              "customExecutable": "/usr/local/bin/legacy-agent",
+              "customArguments": ["--prompt"],
+              "customPrompt": "legacy",
+              "inheritEnvironment": true
+            }
+            """.utf8)
+            defaults.set(legacy, forKey: "agentConfiguration.v1")
+
+            let configuration = Settings(defaults: defaults).agentConfiguration
+
+            XCTAssertEqual(configuration, .kiroCLI)
+            let canonical = try XCTUnwrap(defaults.data(forKey: "agentConfiguration.v1"))
+            let encoded = String(decoding: canonical, as: UTF8.self)
+            XCTAssertTrue(encoded.contains("kiroCLI"))
+            XCTAssertFalse(encoded.contains(legacyProvider))
+        }
     }
 
     func testPersistsExtensibleConfiguration() {
@@ -106,12 +132,7 @@ final class SettingsTests: XCTestCase {
             displayName: "Example Meeting",
             appName: "example",
             policy: .automatic)
-        let agent = AgentConfiguration(
-            provider: .customCommand,
-            customExecutable: "/usr/local/bin/transcript-agent",
-            customArguments: ["--prompt", "{prompt}"],
-            customPrompt: "Clean this transcript",
-            inheritEnvironment: true)
+        let agent = AgentConfiguration.kiroCLI
         let destinations = DestinationConfiguration(
             git: GitDestinationConfiguration(
                 enabled: true,
@@ -176,9 +197,8 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(RecordingStartPolicy.ask.displayName, "Ask before recording")
         XCTAssertEqual(RecordingStartPolicy.automatic.displayName, "Record automatically")
         XCTAssertEqual(AgentProviderKind.disabled.displayName, "None")
-        XCTAssertEqual(AgentProviderKind.claudeCode.displayName, "Claude Code")
         XCTAssertEqual(AgentProviderKind.kiroCLI.displayName, "Kiro CLI")
-        XCTAssertEqual(AgentProviderKind.customCommand.displayName, "Custom command")
+        XCTAssertEqual(AgentProviderKind.allCases, [.disabled, .kiroCLI])
         XCTAssertEqual(
             RecordingAudioMode.microphoneAndSystem.displayName,
             "Computer + microphone")

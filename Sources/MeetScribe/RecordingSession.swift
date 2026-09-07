@@ -28,7 +28,7 @@ struct RecordingSession: Sendable {
     }()
 
     /// Lowercased, hyphen-separated, filesystem-safe slug shared by note naming
-    /// and Claude topic slugs.
+    /// and transcript-agent topic slugs.
     static func slug(_ text: String) -> String {
         text.lowercased()
             .replacingOccurrences(of: " ", with: "-")
@@ -86,7 +86,7 @@ struct RecordingSession: Sendable {
     /// `2026-07-14-q2-fba-qbr` (note filename without the `.md` extension).
     var basename: String { noteURL.deletingPathExtension().lastPathComponent }
 
-    /// The `yyyy-MM-dd` prefix, used to rebuild the name once Claude supplies a topic slug.
+    /// The `yyyy-MM-dd` prefix, used to rebuild the name once an agent supplies a topic slug.
     var datePart: String { String(basename.prefix(10)) }
 
     var assetDir: URL {

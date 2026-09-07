@@ -13,7 +13,6 @@ struct TranscriptHeader {
     let app: String
     let duration: String
     let model: String
-    let cleanedByClaude: Bool
 }
 
 enum TranscriptFormatter {
@@ -190,8 +189,7 @@ enum TranscriptFormatter {
     /// Trailing provenance line: `<!-- meetscribe: app=…, duration=…, model=…, cleaned=… -->`.
     static func metaComment(_ header: TranscriptHeader) -> String {
         "<!-- meetscribe: app=\(header.app), duration=\(header.duration), "
-            + "model=\(header.model), cleaned=\(header.cleanedByClaude), "
-            + "processor=\(header.cleanedByClaude ? "claude-code" : "none") -->"
+            + "model=\(header.model), cleaned=false, processor=none -->"
     }
 
     /// Records the processor after a validated cleanup pass. The prompt forbids the

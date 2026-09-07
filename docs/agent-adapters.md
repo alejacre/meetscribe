@@ -1,23 +1,9 @@
-# Transcript Agent Adapters
+# Kiro Transcript Processing
 
-MeetScribe supports built-in Claude Code and Kiro CLI adapters, plus a
-provider-neutral custom command.
+MeetScribe supports Kiro CLI as its only transcript agent. Processing remains
+optional; disabling Kiro keeps the local Whisper transcript unchanged.
 
-## Custom Command Contract
-
-The configured executable:
-
-1. Receives the complete raw MeetScribe Markdown transcript on stdin.
-2. Receives configured arguments directly through `Process`; no shell is used.
-3. Receives the configured prompt in the argument containing `{prompt}`. If no argument contains the placeholder, the prompt is appended as the final argument.
-4. Writes the processed Markdown to stdout.
-5. Exits with status `0` on success.
-
-The executable path must be absolute and executable.
-
-By default, the process receives only `HOME`, `PATH`, `TMPDIR`, `LANG`, and `USER`. Full environment inheritance is an explicit setting because environment variables can contain credentials.
-
-## Output
+## Output Contract
 
 The required first line is:
 
@@ -64,36 +50,7 @@ send the transcript to the agent a second time. Structurally unsafe or
 excessively expanded output is still rejected; after one failed corrective
 retry, MeetScribe keeps the raw local transcript and reports the failure.
 
-## Example Adapter
-
-This minimal executable forwards stdin to an agent CLI that accepts a prompt argument:
-
-```bash
-#!/bin/sh
-exec /absolute/path/to/agent --prompt "$1"
-```
-
-Configure its arguments as:
-
-```text
-{prompt}
-```
-
-Use an absolute executable path and avoid wrapper scripts when the target CLI can already read stdin. Wrapper scripts execute with the current user's permissions and are part of the trusted computing base.
-
-## Built-in Claude Code Adapter
-
-The Claude Code adapter invokes the local CLI in print mode with:
-
-- The `haiku` model alias
-- Tools disabled
-- Strict empty MCP configuration
-- Session persistence disabled
-- Restricted environment variables
-
-Authentication and service selection remain owned by the user's Claude Code installation. Enabling the adapter sends the complete transcript to that configured service.
-
-## Built-in Kiro CLI Adapter
+## Kiro CLI Adapter
 
 The Kiro adapter invokes the local CLI in non-interactive mode with:
 
@@ -107,5 +64,5 @@ MeetScribe delivers the request and complete transcript over stdin so sensitive
 meeting content does not appear in process arguments. Authentication and model
 selection remain owned by the user's Kiro installation.
 
-As with every adapter, MeetScribe repairs bounded content loss from the raw
-local transcript and rejects output whose structure cannot be restored safely.
+MeetScribe repairs bounded content loss from the raw local transcript and
+rejects output whose structure cannot be restored safely.
