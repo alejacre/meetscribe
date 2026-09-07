@@ -98,13 +98,15 @@ enum KiroCleaner {
         let output = extractMarkdown(from: raw)
         let (slug, body) = TranscriptProcessorSupport.extractTopic(output)
         guard let slug else { throw CleanError.missingTopic }
-        guard let failure = TranscriptProcessorSupport.validationFailure(
+        switch TranscriptProcessorSupport.safeProcessedTranscript(
             original: markdown,
             processed: body)
-        else {
-            return Result(markdown: body, topicSlug: slug)
+        {
+        case .success(let repaired):
+            return Result(markdown: repaired, topicSlug: slug)
+        case .failure(let failure):
+            throw CleanError.invalidOutput(failure)
         }
-        throw CleanError.invalidOutput(failure)
     }
 
     static func extractMarkdown(from output: String) -> String {

@@ -77,13 +77,17 @@ enum ClaudeCleaner {
         guard let slug else {
             throw CleanError.missingTopic
         }
-        if let failure = TranscriptProcessorSupport.validationFailure(
+        let safeBody: String
+        switch TranscriptProcessorSupport.safeProcessedTranscript(
             original: markdown,
             processed: body)
         {
+        case .success(let repaired):
+            safeBody = repaired
+        case .failure(let failure):
             throw CleanError.invalidOutput(failure)
         }
-        return Result(markdown: body, topicSlug: slug)
+        return Result(markdown: safeBody, topicSlug: slug)
     }
 
     /// Parses the leading `<!-- topic: slug -->` line; returns (slug, markdown without that line).

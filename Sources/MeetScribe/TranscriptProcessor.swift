@@ -62,8 +62,10 @@ enum TranscriptProcessorSupport {
     static let minimumShortTurnTokenOverlap = 2
 
     static let defaultPrompt = """
-        You are a transcript editor. Clean up the meeting transcript below: fix punctuation and casing, \
-        remove filler words and false starts, and merge fragments into coherent paragraphs. STRICT RULES: \
+        You are a transcript editor. Clean up the meeting transcript below with minimal edits: fix \
+        punctuation and casing, and remove filler words and false starts only when meaning is preserved. \
+        Never paraphrase, condense, combine, or rewrite a turn; if a turn is unclear, keep its original \
+        words verbatim. STRICT RULES: \
         keep every [hh:mm:ss] timestamp and every **Me:**/**Them:** label exactly as-is; keep each language \
         as spoken and do not translate; do not summarize, reorder, or omit content in the transcript body; \
         keep the YAML frontmatter and trailing <!-- meetscribe: ... --> comment exactly as-is.
@@ -103,6 +105,25 @@ enum TranscriptProcessorSupport {
         validationFailure(original: original, processed: processed) == nil
     }
 
+    /// Returns validated agent Markdown, restoring only transcript turns whose
+    /// recognizable source content fell below the safety thresholds. Structural
+    /// changes remain fatal because they cannot be repaired without guessing.
+    static func safeProcessedTranscript(
+        original: String,
+        processed: String
+    ) -> Result<String, TranscriptValidationFailure> {
+        guard let failure = validationFailure(
+            original: original,
+            processed: processed)
+        else { return .success(processed) }
+        guard failure == .globalContentLoss || failure == .turnContentLoss,
+              let repaired = repairContentLoss(
+                  original: original,
+                  processed: processed)
+        else { return .failure(failure) }
+        return .success(repaired)
+    }
+
     static func validationFailure(
         original: String,
         processed: String
@@ -137,21 +158,115 @@ enum TranscriptProcessorSupport {
             return .globalContentLoss
         }
         let turnsAreSafe = zip(originalTurns, processedTurns).allSatisfy {
-            originalTurn, processedTurn in
-            guard !originalTurn.tokens.isEmpty else {
-                return processedTurn.tokens.isEmpty
-            }
-            let overlap = tokenOverlap(originalTurn.tokens, processedTurn.tokens)
-            if originalTurn.tokens.count <= shortTurnTokenLimit {
-                let halfRoundedUp = (originalTurn.tokens.count + 1) / 2
-                return overlap >= min(
-                    halfRoundedUp,
-                    minimumShortTurnTokenOverlap)
-            }
-            return overlap * 100
-                >= originalTurn.tokens.count * minimumTurnTokenRetentionPercent
+            turnRetainsEnoughContent($0.0, $0.1)
         }
         return turnsAreSafe ? nil : .turnContentLoss
+    }
+
+    private static func repairContentLoss(
+        original: String,
+        processed: String
+    ) -> String? {
+        let originalTurns = transcriptTurns(in: original)
+        let processedTurns = transcriptTurns(in: processed)
+        guard originalTurns.map(\.marker) == processedTurns.map(\.marker) else {
+            return nil
+        }
+
+        var restored = Set(zip(originalTurns, processedTurns).enumerated().compactMap {
+            index, turns in
+            turnRetainsEnoughContent(turns.0, turns.1) ? nil : index
+        })
+        var retainedTokens = originalTurns.indices.reduce(into: 0) { total, index in
+            total += restored.contains(index)
+                ? originalTurns[index].tokens.count
+                : tokenOverlap(originalTurns[index].tokens, processedTurns[index].tokens)
+        }
+        let originalTokenCount = originalTurns.reduce(0) { $0 + $1.tokens.count }
+        if retainedTokens * 100
+            < originalTokenCount * minimumGlobalTokenRetentionPercent
+        {
+            let candidates = originalTurns.indices
+                .filter { !restored.contains($0) }
+                .sorted { left, right in
+                    let leftGain = contentRecoveryGain(
+                        original: originalTurns[left],
+                        processed: processedTurns[left])
+                    let rightGain = contentRecoveryGain(
+                        original: originalTurns[right],
+                        processed: processedTurns[right])
+                    return leftGain == rightGain ? left < right : leftGain > rightGain
+                }
+            for index in candidates {
+                restored.insert(index)
+                retainedTokens += contentRecoveryGain(
+                    original: originalTurns[index],
+                    processed: processedTurns[index])
+                if retainedTokens * 100
+                    >= originalTokenCount * minimumGlobalTokenRetentionPercent
+                {
+                    break
+                }
+            }
+        }
+
+        let repaired = replacingTurnBodies(
+            in: processed,
+            with: original,
+            originalTurns: originalTurns,
+            processedTurns: processedTurns,
+            at: restored)
+        return validationFailure(original: original, processed: repaired) == nil
+            ? repaired
+            : nil
+    }
+
+    private static func replacingTurnBodies(
+        in processed: String,
+        with original: String,
+        originalTurns: [TranscriptTurn],
+        processedTurns: [TranscriptTurn],
+        at restored: Set<Int>
+    ) -> String {
+        var result = ""
+        var cursor = processed.startIndex
+        for index in processedTurns.indices {
+            let processedRange = processedTurns[index].bodyRange
+            result.append(contentsOf: processed[cursor..<processedRange.lowerBound])
+            if restored.contains(index) {
+                result.append(contentsOf: original[originalTurns[index].bodyRange])
+            } else {
+                result.append(contentsOf: processed[processedRange])
+            }
+            cursor = processedRange.upperBound
+        }
+        result.append(contentsOf: processed[cursor...])
+        return result
+    }
+
+    private static func turnRetainsEnoughContent(
+        _ original: TranscriptTurn,
+        _ processed: TranscriptTurn
+    ) -> Bool {
+        guard !original.tokens.isEmpty else {
+            return processed.tokens.isEmpty
+        }
+        let overlap = tokenOverlap(original.tokens, processed.tokens)
+        if original.tokens.count <= shortTurnTokenLimit {
+            let halfRoundedUp = (original.tokens.count + 1) / 2
+            return overlap >= min(
+                halfRoundedUp,
+                minimumShortTurnTokenOverlap)
+        }
+        return overlap * 100
+            >= original.tokens.count * minimumTurnTokenRetentionPercent
+    }
+
+    private static func contentRecoveryGain(
+        original: TranscriptTurn,
+        processed: TranscriptTurn
+    ) -> Int {
+        original.tokens.count - tokenOverlap(original.tokens, processed.tokens)
     }
 
     private static func frontmatter(in markdown: String) -> String? {
@@ -172,6 +287,7 @@ enum TranscriptProcessorSupport {
     private struct TranscriptTurn {
         let marker: String
         let tokens: [String]
+        let bodyRange: Range<String.Index>
     }
 
     private static func transcriptTurns(in markdown: String) -> [TranscriptTurn] {
@@ -194,7 +310,8 @@ enum TranscriptProcessorSupport {
             }
             return TranscriptTurn(
                 marker: String(content[markerRange]),
-                tokens: tokens(in: String(content[textStart..<textEnd])))
+                tokens: tokens(in: String(content[textStart..<textEnd])),
+                bodyRange: textStart..<textEnd)
         }
     }
 
@@ -325,13 +442,17 @@ struct CommandTranscriptProcessor: TranscriptProcessing {
         guard let slug else {
             throw ProcessorError.missingTopic
         }
-        if let failure = TranscriptProcessorSupport.validationFailure(
+        let safeBody: String
+        switch TranscriptProcessorSupport.safeProcessedTranscript(
             original: markdown,
             processed: body)
         {
+        case .success(let repaired):
+            safeBody = repaired
+        case .failure(let failure):
             throw ProcessorError.invalidOutput(failure)
         }
-        return TranscriptProcessingResult(markdown: body, topicSlug: slug)
+        return TranscriptProcessingResult(markdown: safeBody, topicSlug: slug)
     }
 }
 

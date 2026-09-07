@@ -237,6 +237,77 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: countFile, encoding: .utf8), "2")
     }
 
+    func testRunRepairsContentLossWithoutRetryingAgent() throws {
+        let root = try temporaryDirectory("transcription-agent-content-repair")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("lossy-agent")
+        let countFile = root.appendingPathComponent("attempts")
+        let script = """
+            #!/bin/sh
+            count=0
+            if [ -f "\(countFile.path)" ]; then count=$(cat "\(countFile.path)"); fi
+            count=$((count + 1))
+            printf '%s' "$count" > "\(countFile.path)"
+            /usr/bin/awk '
+                BEGIN { print "<!-- topic: recovered-content -->" }
+                {
+                    if (index($0, "[00:00:00] **Me:**") == 1) {
+                        print "[00:00:00] **Me:** We reviewed the launch plan."
+                        next
+                    }
+                    print
+                    if ($0 == "---") {
+                        frontmatterMarkers++
+                        if (frontmatterMarkers == 2) {
+                            print ""
+                            print "## Summary"
+                            print ""
+                            print "The team reviewed the launch plan and operational readiness."
+                        }
+                    }
+                }
+            '
+            """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o700))],
+            ofItemAtPath: executable.path)
+        let session = RecordingSession(
+            root: root,
+            start: Date(timeIntervalSince1970: 1_777_003_200),
+            appName: "zoom")
+        try session.createFolder()
+        let originalTurn = "We reviewed the launch plan customer migration rollback monitoring "
+            + "and ownership."
+        let context = "The team confirmed testing documentation support staffing release timing "
+            + "readiness dependencies risks customer communications approvals metrics dashboards "
+            + "escalation training and operations."
+        let tracks = RecordingTrackTranscriber { _, _ in
+            TranscriptionTracks(
+                mic: [WhisperSegment(start: 0, end: 1, text: originalTurn)],
+                system: [WhisperSegment(start: 3, end: 4, text: context)])
+        }
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: agentConfiguration(executable: executable),
+            trackTranscriber: tracks)
+
+        let markdown = try String(
+            contentsOf: result.finalSession.noteURL,
+            encoding: .utf8)
+        let manifest = try RecordingManifestStore.load(
+            from: result.finalSession.manifestURL)
+        XCTAssertEqual(result.finalSession.basename, "2026-04-24-recovered-content")
+        XCTAssertEqual(result.processorID, "custom-command")
+        XCTAssertNil(result.processingWarning)
+        XCTAssertTrue(markdown.contains("[00:00:00] **Me:** \(originalTurn)"))
+        XCTAssertTrue(markdown.contains("## Summary"))
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
+        XCTAssertEqual(manifest.transcript?.processing?.attempts, 1)
+        XCTAssertEqual(try String(contentsOf: countFile, encoding: .utf8), "1")
+    }
+
     func testRetryProcessingUsesExistingMarkdownWithoutRunningWhisper() throws {
         let root = try temporaryDirectory("transcript-processing-retry")
         defer { try? FileManager.default.removeItem(at: root) }

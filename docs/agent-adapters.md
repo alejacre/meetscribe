@@ -33,8 +33,8 @@ showing a processing warning. The remaining output must:
 - Add `## Summary` before `## Transcript`
 - Preserve the trailing `<!-- meetscribe: ... -->` metadata comment exactly
 - Preserve every timestamp and `**Me:**` / `**Them:**` turn marker in order
-- Preserve recognizable source words in every non-empty turn and at least half
-  of the transcript tokens overall
+- Preserve enough recognizable source words in every non-empty turn and at
+  least 85% of the transcript tokens overall
 - Avoid expanding the transcript body beyond the bounded validation allowance
 
 Example:
@@ -56,9 +56,13 @@ The team reviewed the project.
 <!-- meetscribe: app=zoom, duration=00:10:00, model=example, cleaned=false, processor=none -->
 ```
 
-Topic slugs are limited to three words and 64 UTF-8 bytes. MeetScribe rejects
-structurally unsafe or excessively rewritten output and keeps the raw local
-transcript.
+Topic slugs are limited to three words and 64 UTF-8 bytes. When timestamps and
+speaker markers still match but the agent omits too much content, MeetScribe
+restores only the affected turn bodies from the raw local transcript and runs
+the complete validation again. This deterministic repair is local and does not
+send the transcript to the agent a second time. Structurally unsafe or
+excessively expanded output is still rejected; after one failed corrective
+retry, MeetScribe keeps the raw local transcript and reports the failure.
 
 ## Example Adapter
 
@@ -103,5 +107,5 @@ MeetScribe delivers the request and complete transcript over stdin so sensitive
 meeting content does not appear in process arguments. Authentication and model
 selection remain owned by the user's Kiro installation.
 
-As with every adapter, MeetScribe rejects incomplete or structurally unsafe
-output and retains the raw local transcript.
+As with every adapter, MeetScribe repairs bounded content loss from the raw
+local transcript and rejects output whose structure cannot be restored safely.

@@ -199,6 +199,45 @@ final class ClaudeCleanerTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: envLog, encoding: .utf8), "unset")
     }
 
+    func testCleanRestoresSourceTurnWhenClaudeDropsContent() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meetscribe-claude-repair-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let executable = root.appendingPathComponent("fake-claude")
+        let context = "We confirmed staffing timing support readiness dependencies risks customer "
+            + "communications approvals metrics dashboards escalation training operations ownership "
+            + "launch migration rollback monitoring testing documentation release planning review."
+        let originalTurn = "We reviewed the launch plan customer migration rollback monitoring "
+            + "and ownership."
+        let lossyTranscript = cleanedTranscript("""
+        [00:00:01] **Me:** We reviewed the launch plan.
+        [00:00:02] **Them:** \(context)
+        """)
+        let output = "<!-- topic: planning -->\n" + lossyTranscript
+        let script = """
+        #!/bin/sh
+        cat <<'MEETSCRIBE_OUTPUT'
+        \(output)
+        MEETSCRIBE_OUTPUT
+        """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o700))],
+            ofItemAtPath: executable.path)
+
+        let result = try XCTUnwrap(ClaudeCleaner.clean(
+            transcript("""
+            [00:00:01] **Me:** \(originalTurn)
+            [00:00:02] **Them:** \(context)
+            """),
+            binary: executable.path))
+
+        XCTAssertEqual(result.topicSlug, "planning")
+        XCTAssertTrue(result.markdown.contains("[00:00:01] **Me:** \(originalTurn)"))
+        XCTAssertTrue(result.markdown.contains("## Summary"))
+    }
+
     func testCleanRejectsStructurallyValidOutputWithoutTopic() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("meetscribe-claude-topic-\(UUID().uuidString)", isDirectory: true)
