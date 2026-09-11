@@ -32,14 +32,14 @@ final class SettingsTests: XCTestCase {
     }
 
     private var defaults: UserDefaults!
+    private var suite = ""
 
-    override func setUp() {
-        defaults = UserDefaults(suiteName: "test.meetscribe")!
-        defaults.removePersistentDomain(forName: "test.meetscribe")
+    override func setUpWithError() throws {
+        (defaults, suite) = try TestDefaults.make("settings")
     }
 
     override func tearDown() {
-        defaults.removePersistentDomain(forName: "test.meetscribe")
+        TestDefaults.purge(suite)
         defaults = nil
     }
 

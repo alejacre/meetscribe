@@ -104,7 +104,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-source-warning")
         defer { try? FileManager.default.removeItem(at: root) }
         let (settings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         let warning = "Microphone capture was skipped."
         let recorder = FolderCreatingRecorder()
         recorder.sourceWarning = warning
@@ -127,7 +127,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-audio-mode")
         defer { try? FileManager.default.removeItem(at: root) }
         let (baseSettings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         var settings = baseSettings
         settings.recordingAudioMode = .systemOnly
         let recorder = CapturingFailingRecorder()
@@ -146,7 +146,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-notification-audio-mode")
         defer { try? FileManager.default.removeItem(at: root) }
         let (settings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         let meeting = DetectedMeeting(
             bundleID: "com.microsoft.teams2",
             appName: "teams")
@@ -178,7 +178,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-manual-meeting")
         defer { try? FileManager.default.removeItem(at: root) }
         let (settings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         let meeting = DetectedMeeting(
             bundleID: "com.microsoft.teams2",
             appName: "teams")
@@ -210,7 +210,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-multiple-meetings")
         defer { try? FileManager.default.removeItem(at: root) }
         let (settings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         let teams = DetectedMeeting(
             bundleID: "com.microsoft.teams2",
             appName: "teams")
@@ -247,7 +247,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-ignored-meeting")
         defer { try? FileManager.default.removeItem(at: root) }
         let (settings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         let meeting = DetectedMeeting(
             bundleID: "com.microsoft.teams2",
             appName: "teams")
@@ -284,7 +284,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-hotkey-meeting")
         defer { try? FileManager.default.removeItem(at: root) }
         let (settings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         let meeting = DetectedMeeting(
             bundleID: "com.microsoft.teams2",
             appName: "teams")
@@ -315,7 +315,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-silence-stop")
         defer { try? FileManager.default.removeItem(at: root) }
         let (settings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         let meeting = DetectedMeeting(
             bundleID: "com.microsoft.teams2",
             appName: "teams")
@@ -345,7 +345,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-recent-activity")
         defer { try? FileManager.default.removeItem(at: root) }
         let (settings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         let meeting = DetectedMeeting(
             bundleID: "com.microsoft.teams2",
             appName: "teams")
@@ -376,7 +376,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-manual-silence")
         defer { try? FileManager.default.removeItem(at: root) }
         let (settings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         let recorder = FolderCreatingRecorder()
         let state = AppState()
         let coordinator = RecordingCoordinator(
@@ -402,7 +402,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-meeting-prompt")
         defer { try? FileManager.default.removeItem(at: root) }
         let (settings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         let meeting = DetectedMeeting(
             bundleID: "com.microsoft.teams2",
             appName: "teams")
@@ -428,7 +428,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-stop")
         defer { try? FileManager.default.removeItem(at: root) }
         let (settings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         let recorder = FolderCreatingRecorder()
         let state = AppState()
         let transcriptionCalls = LockedCounter()
@@ -466,7 +466,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-manifest-failure")
         defer { try? FileManager.default.removeItem(at: root) }
         let (settings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         let recorder = FolderCreatingRecorder()
         let state = AppState()
         let coordinator = RecordingCoordinator(
@@ -494,7 +494,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         let root = try temporaryDirectory("coordinator-trash")
         defer { try? FileManager.default.removeItem(at: root) }
         let (settings, suite) = try makeSettings(root: root)
-        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        defer { TestDefaults.purge(suite) }
         let session = RecordingSession(
             root: root,
             start: Date(),
@@ -641,9 +641,7 @@ final class RecordingCoordinatorTests: XCTestCase {
     }
 
     private func makeSettings(root: URL) throws -> (Settings, String) {
-        let suite = "test.meetscribe.coordinator.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defaults.removePersistentDomain(forName: suite)
+        let (defaults, suite) = try TestDefaults.make("coordinator")
         var settings = Settings(defaults: defaults)
         settings.outputFolder = root
         return (settings, suite)

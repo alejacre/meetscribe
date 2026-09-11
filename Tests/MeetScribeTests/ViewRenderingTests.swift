@@ -14,7 +14,7 @@ final class ViewRenderingTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
         for suite in suites {
-            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            TestDefaults.purge(suite)
         }
         roots = []
         suites = []
@@ -272,10 +272,8 @@ final class ViewRenderingTests: XCTestCase {
     }
 
     private func makeSettings(_ label: String) throws -> MeetScribe.Settings {
-        let suite = "test.meetscribe.views.\(label).\(UUID().uuidString)"
+        let (defaults, suite) = try TestDefaults.make("views.\(label)")
         suites.append(suite)
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defaults.removePersistentDomain(forName: suite)
         var settings = MeetScribe.Settings(defaults: defaults)
         settings.outputFolder = try temporaryDirectory(label)
         return settings
