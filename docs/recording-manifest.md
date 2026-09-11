@@ -18,6 +18,21 @@ recording -> recorded -> transcribing -> ready
 - `ready`: the local Markdown note is complete.
 - `failed`: capture, mix, or transcription needs attention.
 
+## Transcript processing
+
+When a transcript agent is enabled, `transcript.processing` records the selected
+processor, whether its latest attempt succeeded or failed, the cumulative attempt
+count, the last attempt time, and the sanitized validation or execution error. The
+rejected agent response is never persisted. This state allows MeetScribe to explain
+a skipped agent after restart and retry processing without running Whisper again.
+
+The attempt count includes automatic Kiro capacity retries. Explicit transient
+capacity failures use bounded backoff at 5, 20, and 60 seconds; permanent failures
+do not consume that retry budget.
+
+`transcript.processorID` remains the marker for a successfully accepted processed
+transcript. Older manifests without `processing` remain valid.
+
 ## Publication
 
 `publicationRequestedAt` distinguishes recordings that should resume from recordings that have never been published. Each destination stores:

@@ -1,6 +1,6 @@
 # Contributing to MeetScribe
 
-MeetScribe welcomes focused bug fixes, tests, documentation, new meeting-app definitions, transcript-agent adapters, and storage destinations.
+MeetScribe welcomes focused bug fixes, tests, documentation, new meeting-app definitions, Kiro processing improvements, and storage destinations.
 
 ## Before You Start
 
@@ -43,14 +43,15 @@ The first launch requests macOS privacy permissions. Unit tests must not require
 ## Design Rules
 
 - Preserve the local recording before invoking an agent or destination.
-- Keep transcript agents and remote publication disabled by default.
+- Keep Kiro processing and remote publication disabled by default.
+- Keep Kiro CLI as the only transcript agent; do not add generic executable or alternative-provider paths.
 - Invoke commands with executable and argument arrays, never shell interpolation.
 - Treat transcripts, audio, environment variables, and SSH configuration as sensitive.
 - Make retries idempotent and persist enough state to recover after restart.
 - Add a schema migration before changing persisted configuration or manifest fields incompatibly.
 - Prefer small protocols at integration boundaries over provider-specific conditionals in `RecordingCoordinator`.
 
-See [Architecture](docs/architecture.md), [Agent adapters](docs/agent-adapters.md), and [Destinations](docs/destinations.md).
+See [Architecture](docs/architecture.md), [Kiro processing](docs/agent-adapters.md), and [Destinations](docs/destinations.md).
 
 ## Tests
 

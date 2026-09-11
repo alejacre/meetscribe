@@ -1,7 +1,7 @@
 <div align="center">
   <img src="Assets/icon-1024.png" width="112" height="112" alt="MeetScribe app icon">
   <h1>MeetScribe</h1>
-  <p><strong>Local-first meeting capture for macOS, with agents and storage you control.</strong></p>
+  <p><strong>Local-first meeting capture for macOS, with optional Kiro processing and storage you control.</strong></p>
   <p>
     <a href="#build-from-source">Build from source</a>
     ·
@@ -24,7 +24,7 @@ them locally with MLX Whisper, optionally processes the Markdown with a CLI agen
 and publishes completed notes to storage you operate.
 
 > **Project status:** pre-release. Builds and automated tests are maintained, but
-> real meeting capture, authenticated agents, SFTP, signing, and notarization still
+> real meeting capture, authenticated Kiro processing, SFTP, signing, and notarization still
 > require the documented manual release checks.
 
 Local files are always written first. Agents, Git publishing, SFTP, and remote audio
@@ -35,7 +35,7 @@ export remain disabled until you configure them.
 | Principle | What it means |
 | --- | --- |
 | **Local first** | Capture and transcription run on your Mac. No MeetScribe account or hosted transcript service. |
-| **Agent agnostic** | Use no agent, Claude Code, Kiro CLI, or any executable that follows the Markdown stdin/stdout contract. |
+| **Kiro processing** | Keep raw local output or use the dedicated, tool-free Kiro CLI integration. |
 | **Storage you control** | Keep notes in a normal folder, commit them to Git, or upload over SFTP using OpenSSH. |
 | **Recoverable** | Versioned manifests preserve recording identity and retry state across failures and restarts. |
 | **Inspectable** | The primary artifact is readable Markdown, with machine state stored in a private sidecar directory. |
@@ -49,7 +49,7 @@ flowchart LR
     C --> D[Markdown note]
     D --> E{Transcript agent enabled?}
     E -- No --> F[Final local note]
-    E -- Yes --> G[Claude Code, Kiro CLI, or custom CLI]
+    E -- Yes --> G[Kiro CLI]
     G --> F
     F --> H{Destination enabled?}
     H -- No --> I[Done]
@@ -77,11 +77,8 @@ flowchart LR
   if the meeting application keeps the call open.
 - Selectable computer-only or computer-plus-microphone capture through ScreenCaptureKit.
 - Locked and verified MLX Whisper model revisions for Apple Silicon.
-- Claude Code adapter pinned to Haiku, with tools and session persistence disabled.
 - Kiro CLI adapter with stdin transcript delivery, a temporary tool-free agent,
-  and automatic session cleanup.
-- Generic command adapter with literal arguments, restricted environment, and
-  structural output validation.
+  automatic session cleanup, structural output validation, and bounded capacity retries.
 - Git publication with clean-worktree checks, scoped commits, and upstream push.
 - Atomic SFTP publication through `/usr/bin/sftp` and the user's OpenSSH config.
 - Persistent manifests for transcription and publication recovery.
@@ -109,7 +106,7 @@ explicitly to install the app.
 
 The first-run assistant installs the pinned transcription engine through your
 existing `uv`, verifies and downloads a locked model, requests macOS permissions,
-selects an output folder, and offers explicit opt-in to Claude Code or Kiro CLI.
+selects an output folder, and offers explicit opt-in to Kiro CLI.
 
 ## Configure
 
@@ -144,17 +141,15 @@ Set the default under **Settings > General > Default audio**. The global shortcu
 and automatic recordings use that default. Meeting notifications show both
 recording modes as separate actions.
 
-### Transcript agents
+### Transcript processing
 
 Open **Settings > Agent**:
 
 - **None** keeps local Whisper output unchanged.
-- **Claude Code** runs the local `claude` CLI with Haiku, tools and persistence disabled.
 - **Kiro CLI** runs a temporary tool-free agent and deletes its local session afterward.
-- **Custom command** runs any absolute executable without a shell.
 
-The custom adapter receives Markdown on stdin and returns validated MeetScribe
-Markdown on stdout. See [Agent adapters](docs/agent-adapters.md).
+MeetScribe sends Markdown to Kiro over stdin and accepts it only after structural
+and content-preservation validation. See [Kiro transcript processing](docs/agent-adapters.md).
 
 ### Destinations
 
@@ -204,8 +199,8 @@ state.
 
 - Audio and transcription are local by default.
 - Recording assets and manifests use owner-only permissions.
-- Transcript agents and remote destinations require explicit configuration.
-- Enabled agents receive the complete transcript.
+- Kiro processing and remote destinations require explicit configuration.
+- When enabled, Kiro receives the complete transcript.
 - Git and SFTP export Markdown by default; manifest, raw JSON, and audio are
   separate opt-ins.
 - Privacy settings can delete separate source tracks after transcription and
@@ -220,10 +215,10 @@ jurisdiction and organization. Report security issues through
 ## Architecture
 
 The application uses typed configuration, persistent recording manifests,
-transcript-agent adapters, and destination adapters. Start with
+the Kiro transcript processor and destination adapters. Start with
 [Architecture](docs/architecture.md), then read:
 
-- [Agent adapter contract](docs/agent-adapters.md)
+- [Kiro processing contract](docs/agent-adapters.md)
 - [Destination behavior](docs/destinations.md)
 - [Manifest schema](docs/recording-manifest.schema.json)
 
@@ -248,7 +243,7 @@ bare repository.
 Focused fixes and additions are welcome, especially:
 
 - New meeting-app definitions
-- Transcript-agent adapters
+- Kiro transcript-processing improvements
 - Storage destinations
 - Recovery, privacy, and accessibility improvements
 - Tests and documentation

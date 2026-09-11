@@ -54,9 +54,9 @@ and performs matching away from the main actor with cancellation between lines.
 ### Transcript Agent
 
 `TranscriptProcessing` accepts Markdown and returns processed Markdown plus a
-required, bounded topic slug. The built-in Claude Code, Kiro CLI, and custom-command
-implementations share validation for structure, turn identity, and bounded
-source-token preservation.
+required, bounded topic slug. Kiro CLI is the only supported transcript processor;
+its output is validated for structure, turn identity, and bounded source-token
+preservation.
 
 Agents run after raw local Markdown is written. Topic renaming completes before
 processed Markdown replaces the raw note, so any processing or rename failure
@@ -67,15 +67,6 @@ leaves a raw transcript intact.
 `RecordingDestination` validates and publishes a `RecordingExportPackage`. Packages contain the note, manifest, raw Whisper JSON, and optional audio. `PublicationService` persists attempts and errors, and `RecordingCoordinator` resumes requested incomplete publications after restart.
 
 ## Adding an Integration
-
-### Transcript Agent
-
-1. Implement `TranscriptProcessing`.
-2. Keep provider authentication outside MeetScribe.
-3. Preserve the adapter contract and structural validation.
-4. Add configuration, UI, tests, and documentation.
-
-Prefer the generic command adapter when it can express the integration without provider-specific code.
 
 ### Destination
 

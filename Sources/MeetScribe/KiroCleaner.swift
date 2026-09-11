@@ -6,30 +6,50 @@ enum KiroCleaner {
 
     struct Result {
         let markdown: String
-        let topicSlug: String
+        let topicSlug: String?
     }
 
-    enum CleanError: Error, LocalizedError {
+    enum CleanError: Error, LocalizedError, Equatable,
+        TranscriptProcessorRetryableError, TranscriptProcessorTransientError
+    {
         case unavailable
-        case missingTopic
-        case invalidOutput
+        case invalidOutput(TranscriptValidationFailure)
         case sessionCleanupFailed
+        case transientCapacity(String)
 
         var errorDescription: String? {
             switch self {
             case .unavailable:
                 "Kiro CLI is configured, but the `kiro-cli` executable is unavailable"
-            case .missingTopic:
-                "Kiro returned a transcript without the required topic name"
-            case .invalidOutput:
-                "Kiro returned an incomplete or structurally unsafe transcript"
+            case .invalidOutput(let reason):
+                "Kiro returned an unsafe transcript: \(reason.localizedDescription)"
             case .sessionCleanupFailed:
                 "Kiro processed the transcript, but its temporary local session could not be deleted"
+            case .transientCapacity(let detail):
+                "Kiro is temporarily unavailable: \(detail)"
             }
+        }
+
+        var retryInstruction: String {
+            switch self {
+            case .invalidOutput(let reason):
+                "Correct this validation failure: \(reason.localizedDescription)."
+            case .unavailable, .sessionCleanupFailed, .transientCapacity:
+                ""
+            }
+        }
+
+        var isTransientCapacityFailure: Bool {
+            if case .transientCapacity = self { return true }
+            return false
         }
     }
 
-    static func clean(_ markdown: String, binary: String? = nil) throws -> Result? {
+    static func clean(
+        _ markdown: String,
+        binary: String? = nil,
+        correction: String? = nil
+    ) throws -> Result? {
         guard let bin = binary ?? ToolFinder.findTool("kiro-cli"),
               FileManager.default.isExecutableFile(atPath: bin)
         else {
@@ -45,7 +65,10 @@ enum KiroCleaner {
         var environment = Subprocess.restrictedEnvironment
         environment["NO_COLOR"] = "1"
         environment["TERM"] = "dumb"
-        let request = prompt + "\n\nTranscript follows:\n\n" + markdown
+        let effectivePrompt = correction.map {
+            prompt + "\n\nYour previous output was rejected. \($0) Regenerate the complete Markdown."
+        } ?? prompt
+        let request = effectivePrompt + "\n\nTranscript follows:\n\n" + markdown
         let raw: String
         do {
             raw = try Subprocess.run(
@@ -65,6 +88,9 @@ enum KiroCleaner {
                 binary: bin,
                 workspace: workspace,
                 environment: environment)
+            if let capacityError = capacityError(from: error) {
+                throw capacityError
+            }
             throw error
         }
 
@@ -79,19 +105,28 @@ enum KiroCleaner {
 
         let output = extractMarkdown(from: raw)
         let (slug, body) = TranscriptProcessorSupport.extractTopic(output)
-        guard let slug else { throw CleanError.missingTopic }
-        guard TranscriptProcessorSupport.structurallyValid(
+        switch TranscriptProcessorSupport.safeProcessedTranscript(
             original: markdown,
             processed: body)
-        else {
-            throw CleanError.invalidOutput
+        {
+        case .success(let repaired):
+            return Result(markdown: repaired, topicSlug: slug)
+        case .failure(let failure):
+            throw CleanError.invalidOutput(failure)
         }
-        return Result(markdown: body, topicSlug: slug)
     }
 
     static func extractMarkdown(from output: String) -> String {
         var plain = output.replacingOccurrences(
             of: #"\u001B\[[0-?]*[ -/]*[@-~]"#,
+            with: "",
+            options: .regularExpression)
+        plain = plain.replacingOccurrences(of: "\r\n", with: "\n")
+        plain = plain.replacingOccurrences(of: "\r", with: "\n")
+        // Kiro prefixes the first rendered Markdown line with its terminal
+        // prompt. Remove it only before a topic marker or frontmatter rule.
+        plain = plain.replacingOccurrences(
+            of: #"(?m)^>\s+(?=(?:<!-- topic:|[━─]{3,}\s*$))"#,
             with: "",
             options: .regularExpression)
         // Kiro's non-interactive terminal renderer consumes Markdown syntax:
@@ -106,7 +141,13 @@ enum KiroCleaner {
             of: #"(?m)^(\[\d{2}:\d{2}:\d{2}\])\s+(Me|Them):"#,
             with: "$1 **$2:**",
             options: .regularExpression)
-        guard let start = plain.range(of: "<!-- topic:") else { return plain }
+        let start = plain.range(
+                of: #"(?m)^[ \t]*<!-- topic:[^\n]*-->[ \t]*$"#,
+                options: .regularExpression)
+            ?? plain.range(
+                of: #"(?m)^---[ \t]*$"#,
+                options: .regularExpression)
+        guard let start else { return plain }
         var markdown = String(plain[start.lowerBound...])
         if let credits = markdown.range(
             of: #"\n\s*▸ Credits:"#,
@@ -115,6 +156,45 @@ enum KiroCleaner {
             markdown = String(markdown[..<credits.lowerBound])
         }
         return markdown.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+    }
+
+    static func capacityError(from error: Error) -> CleanError? {
+        guard case SubprocessError.nonZeroExit(_, let stderr) = error else {
+            return nil
+        }
+        let text = stderr.lowercased()
+        let phrases = [
+            "429",
+            "at capacity",
+            "insufficient capacity",
+            "service capacity",
+            "overloaded",
+            "internal server error",
+            "internalserverexception",
+            "rate exceeded",
+            "rate limit",
+            "retry-after",
+            "service unavailable",
+            "serviceunavailable",
+            "temporarily unavailable",
+            "throttl",
+            "too many requests",
+            "toomanyrequests",
+            "try again later",
+            "modelnotready",
+            "model not ready",
+            "request limit exceeded",
+            "requestlimitexceeded",
+        ]
+        let serverCodes = ["500", "502", "503", "504"].contains { code in
+            text.contains("http \(code)")
+                || text.contains("status \(code)")
+                || text.contains("status code \(code)")
+        }
+        guard serverCodes || phrases.contains(where: text.contains) else {
+            return nil
+        }
+        return .transientCapacity(error.localizedDescription)
     }
 
     private static func createAgent(in workspace: URL) throws {

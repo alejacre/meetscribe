@@ -132,6 +132,14 @@ struct MeetScribeApp: App {
                                     coordinator.retryTranscription(note: record.noteURL)
                                 }
                             }
+                            if record.needsTranscriptProcessing,
+                               Settings().agentConfiguration.provider != .disabled
+                            {
+                                Button("Retry transcript agent") {
+                                    coordinator.retryTranscriptProcessing(
+                                        note: record.noteURL)
+                                }
+                            }
                             if record.hasTranscript,
                                Settings().destinationConfiguration.hasEnabledDestination
                             {
@@ -186,6 +194,7 @@ struct MeetScribeApp: App {
             RecordingsView(
                 state: state,
                 onRetryTranscription: coordinator.retryTranscription,
+                onRetryProcessing: coordinator.retryTranscriptProcessing,
                 onRetryPublication: coordinator.retryPublication)
         }
             .defaultSize(width: 1080, height: 720)

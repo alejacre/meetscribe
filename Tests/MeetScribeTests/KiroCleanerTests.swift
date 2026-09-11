@@ -33,14 +33,45 @@ final class KiroCleanerTests: XCTestCase {
         XCTAssertFalse(markdown.contains("\u{001B}"))
     }
 
+    func testExtractMarkdownFindsFrontmatterWhenKiroOmitsTopic() {
+        let output = """
+            \u{001B}[mWARNING: ignored
+            ------
+
+            \u{001B}[m> \u{001B}[0m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+            date: 2026-08-20
+            ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+            \u{001B}[m\u{001B}[1m## Summary\u{001B}[0m
+            Greeting.
+
+            \u{001B}[m\u{001B}[1m## Transcript\u{001B}[0m
+            [00:00:01] \u{001B}[1mMe:\u{001B}[22m Hello.
+
+            <!-- meetscribe: app=manual, duration=00:00:02, model=test, cleaned=false, processor=none -->
+
+             ▸ Credits: 1.0
+            """
+
+        let markdown = KiroCleaner.extractMarkdown(from: output)
+
+        XCTAssertTrue(markdown.hasPrefix("---\ndate: 2026-08-20\n---"))
+        XCTAssertTrue(markdown.contains("## Summary"))
+        XCTAssertTrue(markdown.contains("[00:00:01] **Me:** Hello."))
+        XCTAssertFalse(markdown.contains("WARNING:"))
+        XCTAssertFalse(markdown.contains("Credits:"))
+    }
+
     func testLiveKiroSmokeWhenRequested() throws {
         guard ProcessInfo.processInfo.environment["MEETSCRIBE_LIVE_KIRO"] == "1" else {
             throw XCTSkip("Set MEETSCRIBE_LIVE_KIRO=1 to run the authenticated Kiro smoke test.")
         }
 
-        let result = try XCTUnwrap(KiroCleaner.clean(originalTranscript()))
+        let result = try XCTUnwrap(KiroCleaner.clean(
+            originalTranscript(),
+            binary: ProcessInfo.processInfo.environment["MEETSCRIBE_LIVE_KIRO_BINARY"]))
 
-        XCTAssertFalse(result.topicSlug.isEmpty)
+        XCTAssertFalse(try XCTUnwrap(result.topicSlug).isEmpty)
         XCTAssertTrue(result.markdown.contains("## Summary"))
         XCTAssertTrue(result.markdown.contains("[00:00:01] **Me:**"))
     }
@@ -113,12 +144,122 @@ final class KiroCleanerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: workspace))
     }
 
+    func testCleanRestoresSourceTurnWhenKiroDropsContent() throws {
+        let root = try temporaryDirectory("kiro-content-repair")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("fake-kiro")
+        let context = "We confirmed staffing timing support readiness dependencies risks customer "
+            + "communications approvals metrics dashboards escalation training operations ownership "
+            + "launch migration rollback monitoring testing documentation release planning review cadence."
+        let originalTurn = "We reviewed the launch plan customer migration rollback monitoring "
+            + "and ownership."
+        let processed = processedTranscript("""
+        [00:00:01] **Me:** We reviewed the launch plan.
+        [00:00:02] **Them:** \(context)
+        """)
+        let script = """
+            #!/bin/sh
+            case " $* " in
+              *" --list-sessions "*)
+                printf '[{"sessions":[{"sessionId":"temporary-session"}]}]'
+                exit 0
+                ;;
+              *" --delete-session "*)
+                exit 0
+                ;;
+            esac
+            cat <<'MEETSCRIBE_OUTPUT'
+            \(processed)
+            MEETSCRIBE_OUTPUT
+            """
+        try makeExecutable(script, at: executable)
+
+        let result = try XCTUnwrap(KiroCleaner.clean(
+            originalTranscript("""
+            [00:00:01] **Me:** \(originalTurn)
+            [00:00:02] **Them:** \(context)
+            """),
+            binary: executable.path))
+
+        XCTAssertEqual(result.topicSlug, "planning")
+        XCTAssertTrue(result.markdown.contains("[00:00:01] **Me:** \(originalTurn)"))
+        XCTAssertTrue(result.markdown.contains("## Summary"))
+    }
+
+    func testCleanAcceptsSafeTranscriptWhenKiroOmitsTopic() throws {
+        let root = try temporaryDirectory("kiro-missing-topic")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("fake-kiro")
+        let script = """
+            #!/bin/sh
+            case " $* " in
+              *" --list-sessions "*)
+                printf '[{"sessions":[{"sessionId":"temporary-session"}]}]'
+                exit 0
+                ;;
+              *" --delete-session "*)
+                exit 0
+                ;;
+            esac
+            cat <<'MEETSCRIBE_OUTPUT'
+            ---
+            date: 2026-08-20
+            attendees: []
+            tags: [meeting, transcript]
+            ---
+
+            ## Summary
+
+            Greeting.
+
+            ## Transcript
+
+            [00:00:01] **Me:** Hello.
+
+            <!-- meetscribe: app=manual, duration=00:00:02, model=test, cleaned=false, processor=none -->
+            MEETSCRIBE_OUTPUT
+            """
+        try makeExecutable(script, at: executable)
+
+        let result = try XCTUnwrap(
+            KiroCleaner.clean(originalTranscript(), binary: executable.path))
+
+        XCTAssertNil(result.topicSlug)
+        XCTAssertTrue(result.markdown.contains("## Summary"))
+        XCTAssertTrue(result.markdown.contains("[00:00:01] **Me:** Hello."))
+    }
+
     func testConfiguredMissingBinaryFailsExplicitly() {
         XCTAssertThrowsError(
             try KiroCleaner.clean(originalTranscript(), binary: "/missing/kiro-cli")
         ) { error in
             XCTAssertEqual(error as? KiroCleaner.CleanError, .unavailable)
         }
+    }
+
+    func testClassifiesCapacityAndServiceFailuresAsTransient() throws {
+        let messages = [
+            "429 Too Many Requests",
+            "ThrottlingException: rate exceeded",
+            "Model is overloaded; try again later",
+            "HTTP 503 Service Unavailable",
+            "insufficient capacity",
+        ]
+
+        for message in messages {
+            let error = try XCTUnwrap(KiroCleaner.capacityError(
+                from: SubprocessError.nonZeroExit(1, stderr: message)))
+            XCTAssertTrue(error.isTransientCapacityFailure, message)
+        }
+    }
+
+    func testDoesNotClassifyPermanentOrGenericTimeoutFailuresAsCapacity() {
+        XCTAssertNil(KiroCleaner.capacityError(
+            from: SubprocessError.nonZeroExit(
+                1,
+                stderr: "Authentication failed: invalid profile")))
+        XCTAssertNil(KiroCleaner.capacityError(
+            from: SubprocessError.timeout(300)))
     }
 
     func testCleanFailsWhenTemporarySessionCannotBeDeleted() throws {
@@ -153,6 +294,10 @@ final class KiroCleanerTests: XCTestCase {
     }
 
     private func originalTranscript() -> String {
+        originalTranscript("[00:00:01] **Me:** um hello")
+    }
+
+    private func originalTranscript(_ body: String) -> String {
         """
         ---
         date: 2026-08-20
@@ -162,13 +307,17 @@ final class KiroCleanerTests: XCTestCase {
 
         ## Transcript
 
-        [00:00:01] **Me:** um hello
+        \(body)
 
         <!-- meetscribe: app=manual, duration=00:00:02, model=test, cleaned=false, processor=none -->
         """
     }
 
     private func processedTranscript() -> String {
+        processedTranscript("[00:00:01] **Me:** Hello.")
+    }
+
+    private func processedTranscript(_ body: String) -> String {
         """
         <!-- topic: planning -->
         ---
@@ -183,7 +332,7 @@ final class KiroCleanerTests: XCTestCase {
 
         ## Transcript
 
-        [00:00:01] **Me:** Hello.
+        \(body)
 
         <!-- meetscribe: app=manual, duration=00:00:02, model=test, cleaned=false, processor=none -->
         """

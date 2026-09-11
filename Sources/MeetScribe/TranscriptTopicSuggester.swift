@@ -2,18 +2,18 @@ import Foundation
 
 enum TranscriptTopicSuggester {
     private static let stopwords: Set<String> = [
-        "about", "actually", "also", "and", "are", "because", "been", "being",
+        "about", "actually", "all", "also", "and", "are", "because", "been", "being",
         "but", "can", "could", "data", "did", "does", "doing", "for", "from",
         "going", "good", "have", "here", "how", "into", "issue", "just", "know",
         "like", "make", "maybe", "meeting", "need", "now", "okay", "one", "our",
-        "problem", "really", "right", "see", "should", "some", "than", "thank",
+        "not", "problem", "really", "right", "see", "should", "some", "than", "thank",
         "that", "the", "their", "them", "then", "there", "these", "they", "thing",
         "things", "think", "this", "those", "three", "two", "use", "used", "using",
         "very", "want", "was", "we", "were", "what", "when", "where", "which",
         "will", "with", "would", "yeah", "yes", "you", "your",
         "como", "con", "cuando", "datos", "del", "desde", "entonces", "esta",
         "este", "esto", "gracias", "hay", "los", "para", "pero", "por", "porque",
-        "que", "sin", "son", "una", "vamos",
+        "que", "sin", "son", "una", "vale", "vamos", "más",
     ]
 
     static func slug(mic: [WhisperSegment], system: [WhisperSegment]) -> String? {
@@ -38,7 +38,9 @@ enum TranscriptTopicSuggester {
         let firstIndex = Dictionary(
             tokens.enumerated().reversed().map { ($0.element, $0.offset) },
             uniquingKeysWith: { latest, _ in latest })
-        let pairs = zip(tokens, tokens.dropFirst()).map { "\($0)-\($1)" }
+        let pairs = zip(tokens, tokens.dropFirst())
+            .filter { $0 != $1 }
+            .map { "\($0)-\($1)" }
         let pairCounts = Dictionary(pairs.map { ($0, 1) }, uniquingKeysWith: +)
         if let pair = pairCounts.keys.max(by: { left, right in
             let leftWords = left.split(separator: "-").map(String.init)

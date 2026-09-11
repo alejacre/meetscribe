@@ -77,6 +77,38 @@
         },
         "processorID": {
           "type": "string"
+        },
+        "processing": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "processorID",
+            "phase",
+            "attempts",
+            "lastAttemptedAt"
+          ],
+          "properties": {
+            "processorID": {
+              "type": "string"
+            },
+            "phase": {
+              "enum": [
+                "succeeded",
+                "failed"
+              ]
+            },
+            "attempts": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "lastAttemptedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "lastError": {
+              "type": "string"
+            }
+          }
         }
       }
     },

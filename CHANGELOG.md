@@ -10,8 +10,9 @@ The project follows semantic versioning once public releases begin.
 
 - Configurable per-application recording policies: ignore, ask, and automatic
 - Custom meeting applications by bundle identifier
-- Pluggable transcript agents with Claude Code and generic command adapters
-- Kiro CLI transcript adapter with stdin delivery and temporary-session cleanup
+- Kiro-only transcript processing with stdin delivery, structural validation,
+  temporary-session cleanup, bounded capacity retries, and migration from removed
+  provider configurations
 - Git publication with commit, push, retry, and dirty-worktree protection
 - SFTP publication through OpenSSH with strict host verification and staged rename
 - Versioned recording manifests and restart-safe publication state
@@ -30,6 +31,7 @@ The project follows semantic versioning once public releases begin.
 ### Fixed
 
 - Microphone capture no longer takes over a Bluetooth headset's call audio route
+- Safe Kiro cleanup no longer fails or retries when the model omits a topic name
 - Subprocess completion no longer waits indefinitely when a descendant retains an output pipe
 - Meeting-probe failures no longer masquerade as meeting-end events
 - Transcript-agent validation rejects substantial partial transcript loss

@@ -83,23 +83,16 @@ final class SetupModelTests: XCTestCase {
             ])
     }
 
-    func testSetupPreservesAndCanChangeCustomAgentProvider() throws {
-        var settings = try makeSettings("custom-agent-provider")
-        settings.agentConfiguration = AgentConfiguration(
-            provider: .customCommand,
-            customExecutable: "/tmp/transcript-agent",
-            customArguments: ["--prompt", "{prompt}"],
-            customPrompt: "Clean this transcript")
+    func testSetupPreservesAndCanDisableKiroProvider() throws {
+        var settings = try makeSettings("kiro-agent-provider")
+        settings.agentConfiguration = .kiroCLI
         let model = SetupModel(settings: settings)
 
-        XCTAssertEqual(model.agentProvider, .customCommand)
-        model.setAgentProvider(.kiroCLI)
-
         XCTAssertEqual(model.agentProvider, .kiroCLI)
-        XCTAssertEqual(settings.agentConfiguration.provider, .kiroCLI)
-        XCTAssertEqual(
-            settings.agentConfiguration.customExecutable,
-            "/tmp/transcript-agent")
+        model.setAgentProvider(.disabled)
+
+        XCTAssertEqual(model.agentProvider, .disabled)
+        XCTAssertEqual(settings.agentConfiguration.provider, .disabled)
     }
 
     func testCheckEngineAcceptsConfiguredAndPinnedDiscoveredTools() async throws {
@@ -252,7 +245,6 @@ final class SetupModelTests: XCTestCase {
 
     func testLifecycleOutputAgentsAndCompletionPersistence() async throws {
         let harness = Harness(root: try temporaryDirectory("lifecycle"))
-        harness.tools["claude"] = "/usr/bin/true"
         harness.tools["kiro-cli"] = "/usr/bin/true"
         var settings = try makeSettings("lifecycle")
         settings.mlxWhisperPath = harness.root.appendingPathComponent("missing").path
@@ -261,7 +253,6 @@ final class SetupModelTests: XCTestCase {
         model.beginChecks()
         await waitUntil {
             model.enginePhase == .missing
-                && model.claudeFound == true
                 && model.kiroFound == true
         }
 

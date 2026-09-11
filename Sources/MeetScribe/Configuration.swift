@@ -79,31 +79,39 @@ enum MeetingApps {
 
 enum AgentProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case disabled
-    case claudeCode
     case kiroCLI
-    case customCommand
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
         case .disabled: "None"
-        case .claudeCode: "Claude Code"
         case .kiroCLI: "Kiro CLI"
-        case .customCommand: "Custom command"
         }
+    }
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        switch value {
+        case Self.disabled.rawValue:
+            self = .disabled
+        case Self.kiroCLI.rawValue, "claudeCode", "customCommand":
+            self = .kiroCLI
+        default:
+            self = .disabled
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
     }
 }
 
 struct AgentConfiguration: Codable, Equatable, Sendable {
     var provider: AgentProviderKind = .disabled
-    var customExecutable = ""
-    var customArguments: [String] = []
-    var customPrompt = TranscriptProcessorSupport.defaultPrompt
-    var inheritEnvironment = false
 
     static let disabled = AgentConfiguration()
-    static let claudeCode = AgentConfiguration(provider: .claudeCode)
     static let kiroCLI = AgentConfiguration(provider: .kiroCLI)
 }
 

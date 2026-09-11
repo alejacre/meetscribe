@@ -195,30 +195,20 @@ struct SetupView: View {
     private var cleanupStep: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(
-                "Optionally process transcripts with Claude Code or Kiro CLI. The complete transcript "
-                    + "is sent to the service configured by the selected local CLI."
+                "Optionally process transcripts with Kiro CLI. The complete transcript is sent to "
+                    + "the service configured by your local Kiro installation."
             )
                 .foregroundStyle(.secondary)
-            HStack(spacing: 18) {
-                toolStatus(name: "Claude", found: model.claudeFound)
-                toolStatus(name: "Kiro", found: model.kiroFound)
-            }
+            toolStatus(name: "Kiro", found: model.kiroFound)
             Picker("Transcript agent", selection: Binding(
                 get: { model.agentProvider },
                 set: { model.setAgentProvider($0) }))
             {
                 Text(AgentProviderKind.disabled.displayName)
                     .tag(AgentProviderKind.disabled)
-                Text(AgentProviderKind.claudeCode.displayName)
-                    .tag(AgentProviderKind.claudeCode)
-                    .disabled(model.claudeFound == false)
                 Text(AgentProviderKind.kiroCLI.displayName)
                     .tag(AgentProviderKind.kiroCLI)
                     .disabled(model.kiroFound == false)
-                if model.agentProvider == .customCommand {
-                    Text(AgentProviderKind.customCommand.displayName)
-                        .tag(AgentProviderKind.customCommand)
-                }
             }
             cleanupProviderDescription
             .font(.caption)
@@ -230,12 +220,8 @@ struct SetupView: View {
         switch model.agentProvider {
         case .disabled:
             Text("No agent is used; the local Whisper transcript is kept unchanged.")
-        case .claudeCode:
-            Text("Claude runs with the Haiku model, tools and session persistence disabled.")
         case .kiroCLI:
             Text("Kiro runs without tools; MeetScribe deletes its temporary local session afterward.")
-        case .customCommand:
-            Text("The custom command remains configured. Edit it later in Settings > Agent.")
         }
     }
 

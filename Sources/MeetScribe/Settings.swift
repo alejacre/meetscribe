@@ -66,21 +66,21 @@ struct Settings: @unchecked Sendable {
     var agentConfiguration: AgentConfiguration {
         get {
             if let stored: AgentConfiguration = decode(Key.agentConfiguration) {
+                encode(stored, forKey: Key.agentConfiguration)
+                d.removeObject(forKey: Key.claudeCleanupEnabled)
                 return stored
             }
-            return d.object(forKey: Key.claudeCleanupEnabled) as? Bool == true
-                ? .claudeCode
-                : .disabled
+            let migrated = d.object(forKey: Key.claudeCleanupEnabled) as? Bool == true
+                ? AgentConfiguration.kiroCLI
+                : AgentConfiguration.disabled
+            encode(migrated, forKey: Key.agentConfiguration)
+            d.removeObject(forKey: Key.claudeCleanupEnabled)
+            return migrated
         }
         set {
             encode(newValue, forKey: Key.agentConfiguration)
-            d.set(newValue.provider == .claudeCode, forKey: Key.claudeCleanupEnabled)
+            d.removeObject(forKey: Key.claudeCleanupEnabled)
         }
-    }
-
-    var claudeCleanupEnabled: Bool {
-        get { agentConfiguration.provider == .claudeCode }
-        set { agentConfiguration = newValue ? .claudeCode : .disabled }
     }
 
     var meetingRules: [MeetingRule] {

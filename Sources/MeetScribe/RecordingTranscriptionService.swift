@@ -39,6 +39,23 @@ struct RecordingTrackTranscriber: Sendable {
     }
 }
 
+struct RecordingTranscriptProcessorFactory: Sendable {
+    let make: @Sendable (AgentConfiguration) -> (any TranscriptProcessing)?
+
+    static let live = RecordingTranscriptProcessorFactory {
+        TranscriptProcessorFactory.make(configuration: $0)
+    }
+}
+
+struct TranscriptProcessingRetryController: Sendable {
+    let capacityDelays: [TimeInterval]
+    let sleep: @Sendable (TimeInterval) -> Void
+
+    static let live = TranscriptProcessingRetryController(
+        capacityDelays: [5, 20, 60],
+        sleep: { Thread.sleep(forTimeInterval: $0) })
+}
+
 struct RecordingTranscriptionRunner: Sendable {
     let run: @Sendable (
         _ session: RecordingSession,
@@ -47,6 +64,19 @@ struct RecordingTranscriptionRunner: Sendable {
 
     static let live = RecordingTranscriptionRunner {
         try RecordingTranscriptionService.run(session: $0, configuration: $1)
+    }
+}
+
+struct RecordingTranscriptProcessingRunner: Sendable {
+    let run: @Sendable (
+        _ session: RecordingSession,
+        _ configuration: RecordingTranscriptionConfiguration
+    ) throws -> RecordingTranscriptionResult
+
+    static let live = RecordingTranscriptProcessingRunner {
+        try RecordingTranscriptionService.retryProcessing(
+            session: $0,
+            configuration: $1)
     }
 }
 
@@ -59,10 +89,37 @@ struct RecordingFinalizerRunner: Sendable {
 }
 
 enum RecordingTranscriptionService {
+    enum ProcessingError: Error, LocalizedError {
+        case agentDisabled
+        case alreadyProcessed
+        case missingTranscriptMetadata
+
+        var errorDescription: String? {
+            switch self {
+            case .agentDisabled:
+                "Enable a transcript agent before retrying processing."
+            case .alreadyProcessed:
+                "This transcript has already been processed."
+            case .missingTranscriptMetadata:
+                "The transcript is missing recovery metadata."
+            }
+        }
+    }
+
+    private struct ProcessingOutcome {
+        var markdown: String
+        var topicSlug: String? = nil
+        var processorID: String? = nil
+        var metadata: TranscriptProcessingMetadata? = nil
+        var warning: String? = nil
+    }
+
     static func run(
         session: RecordingSession,
         configuration: RecordingTranscriptionConfiguration,
         trackTranscriber: RecordingTrackTranscriber = .live,
+        processorFactory: RecordingTranscriptProcessorFactory = .live,
+        retryController: TranscriptProcessingRetryController = .live,
         finalizer: RecordingFinalizerRunner = .live
     ) throws -> RecordingTranscriptionResult {
         try session.ensureManifest()
@@ -89,8 +146,7 @@ enum RecordingTranscriptionService {
                 date: RecordingSession.headerDateFormatter.string(from: session.start),
                 app: appLabel.isEmpty ? "manual" : appLabel,
                 duration: TranscriptFormatter.hms(duration),
-                model: configuration.whisperModel,
-                cleanedByClaude: false))
+                model: configuration.whisperModel))
         try markdown.write(
             to: session.transcriptMD,
             atomically: true,
@@ -104,25 +160,26 @@ enum RecordingTranscriptionService {
             system: system)
         var processingWarning: String?
         var processorID: String?
-        if let processor = TranscriptProcessorFactory.make(
-            configuration: configuration.agentConfiguration)
+        var processingMetadata: TranscriptProcessingMetadata?
+        if let processor = processorFactory.make(configuration.agentConfiguration)
         {
-            do {
-                if let result = try processor.process(markdown) {
-                    finalMarkdown = TranscriptFormatter.markProcessed(
-                        result.markdown,
-                        by: processor.id)
-                    topicSlug = result.topicSlug
-                    processorID = processor.id
-                }
-            } catch {
-                processingWarning = error.localizedDescription
-            }
+            let outcome = process(
+                markdown,
+                with: processor,
+                startingAttempts: 0,
+                retryController: retryController)
+            finalMarkdown = outcome.markdown
+            topicSlug = outcome.topicSlug ?? topicSlug
+            processorID = outcome.processorID
+            processingMetadata = outcome.metadata
+            processingWarning = outcome.warning
         }
 
-        if let topicSlug {
+        if topicSlug != nil || processorID != nil {
             do {
-                finalNote = try finalizer.move(session, topicSlug)
+                if let topicSlug {
+                    finalNote = try finalizer.move(session, topicSlug)
+                }
                 try finalMarkdown.write(
                     to: finalNote,
                     atomically: true,
@@ -137,6 +194,11 @@ enum RecordingTranscriptionService {
                     .joined(separator: " ")
                 finalNote = session.noteURL
                 processorID = nil
+                if var metadata = processingMetadata {
+                    metadata.phase = .failed
+                    metadata.lastError = processingWarning
+                    processingMetadata = metadata
+                }
             }
         }
 
@@ -148,7 +210,8 @@ enum RecordingTranscriptionService {
             manifest.transcript = TranscriptRunMetadata(
                 completedAt: Date(),
                 model: configuration.whisperModel,
-                processorID: processorID)
+                processorID: processorID,
+                processing: processingMetadata)
         }
         do {
             try RetentionService.applyPostTranscription(
@@ -164,5 +227,238 @@ enum RecordingTranscriptionService {
             finalSession: finalSession,
             processingWarning: processingWarning,
             processorID: processorID)
+    }
+
+    static func retryProcessing(
+        session: RecordingSession,
+        configuration: RecordingTranscriptionConfiguration,
+        processorFactory: RecordingTranscriptProcessorFactory = .live,
+        retryController: TranscriptProcessingRetryController = .live,
+        finalizer: RecordingFinalizerRunner = .live
+    ) throws -> RecordingTranscriptionResult {
+        guard let processor = processorFactory.make(configuration.agentConfiguration)
+        else { throw ProcessingError.agentDisabled }
+        let manifest = try RecordingManifestStore.load(from: session.manifestURL)
+        guard let transcript = manifest.transcript else {
+            throw ProcessingError.missingTranscriptMetadata
+        }
+        guard transcript.processorID == nil else {
+            throw ProcessingError.alreadyProcessed
+        }
+        let markdown = try String(contentsOf: session.noteURL, encoding: .utf8)
+        let outcome = process(
+            markdown,
+            with: processor,
+            startingAttempts: transcript.processing?.attempts ?? 0,
+            retryController: retryController)
+
+        var finalNote = session.noteURL
+        var finalProcessorID = outcome.processorID
+        var processingMetadata = outcome.metadata
+        var processingWarning = outcome.warning
+        if outcome.processorID != nil {
+            do {
+                if let topicSlug = outcome.topicSlug {
+                    finalNote = try finalizer.move(session, topicSlug)
+                }
+                try outcome.markdown.write(
+                    to: finalNote,
+                    atomically: true,
+                    encoding: .utf8)
+                try RecordingSession(existingNote: finalNote, start: session.start)
+                    .secureFile(finalNote)
+            } catch {
+                processingWarning = [processingWarning, error.localizedDescription]
+                    .compactMap { $0 }
+                    .joined(separator: " ")
+                finalNote = session.noteURL
+                finalProcessorID = nil
+                if var metadata = processingMetadata {
+                    metadata.phase = .failed
+                    metadata.lastError = processingWarning
+                    processingMetadata = metadata
+                }
+            }
+        }
+
+        let finalSession = RecordingSession(existingNote: finalNote, start: session.start)
+        try RecordingManifestStore.update(at: finalSession.manifestURL) { updated in
+            updated.lifecycle = .ready
+            updated.transcript?.processorID = finalProcessorID
+            updated.transcript?.processing = processingMetadata
+        }
+        return RecordingTranscriptionResult(
+            finalSession: finalSession,
+            processingWarning: processingWarning,
+            processorID: finalProcessorID)
+    }
+
+    private static func process(
+        _ markdown: String,
+        with processor: any TranscriptProcessing,
+        startingAttempts: Int,
+        retryController: TranscriptProcessingRetryController
+    ) -> ProcessingOutcome {
+        var attempts = startingAttempts
+        var attemptedAt = Date()
+        let firstAttempt = performProcessingAttempt(
+            markdown,
+            correction: nil,
+            with: processor,
+            attempts: &attempts,
+            attemptedAt: &attemptedAt,
+            retryController: retryController)
+        switch firstAttempt {
+        case .success(let result?):
+            return successOutcome(
+                result,
+                processor: processor,
+                attempts: attempts,
+                attemptedAt: attemptedAt)
+        case .success(nil):
+            return ProcessingOutcome(
+                markdown: markdown,
+                metadata: TranscriptProcessingMetadata(
+                    processorID: processor.id,
+                    phase: .failed,
+                    attempts: attempts,
+                    lastAttemptedAt: attemptedAt,
+                    lastError: "The transcript agent returned no output."),
+                warning: "The transcript agent returned no output.")
+        case .failure(let firstError, let firstCapacityRetries):
+            guard let retryable = firstError as? any TranscriptProcessorRetryableError,
+                  !retryable.retryInstruction.isEmpty
+            else {
+                return failureOutcome(
+                    markdown: markdown,
+                    processor: processor,
+                    attempts: attempts,
+                    attemptedAt: attemptedAt,
+                    warning: failureWarning(
+                        firstError,
+                        capacityRetries: firstCapacityRetries))
+            }
+
+            let correctionAttempt = performProcessingAttempt(
+                markdown,
+                correction: retryable.retryInstruction,
+                with: processor,
+                attempts: &attempts,
+                attemptedAt: &attemptedAt,
+                retryController: retryController)
+            switch correctionAttempt {
+            case .success(let result?):
+                return successOutcome(
+                    result,
+                    processor: processor,
+                    attempts: attempts,
+                    attemptedAt: attemptedAt)
+            case .success(nil):
+                return failureOutcome(
+                    markdown: markdown,
+                    processor: processor,
+                    attempts: attempts,
+                    attemptedAt: attemptedAt,
+                    warning: "The transcript agent returned no output after an automatic retry.")
+            case .failure(let error, let capacityRetries):
+                return failureOutcome(
+                    markdown: markdown,
+                    processor: processor,
+                    attempts: attempts,
+                    attemptedAt: attemptedAt,
+                    warning: firstError.localizedDescription
+                        + " Automatic retry failed: "
+                        + failureWarning(
+                            error,
+                            capacityRetries: capacityRetries))
+            }
+        }
+    }
+
+    private enum ProcessorAttemptOutcome {
+        case success(TranscriptProcessingResult?)
+        case failure(any Error, capacityRetries: Int)
+    }
+
+    private static func performProcessingAttempt(
+        _ markdown: String,
+        correction: String?,
+        with processor: any TranscriptProcessing,
+        attempts: inout Int,
+        attemptedAt: inout Date,
+        retryController: TranscriptProcessingRetryController
+    ) -> ProcessorAttemptOutcome {
+        var capacityRetries = 0
+        while true {
+            attempts += 1
+            attemptedAt = Date()
+            do {
+                return .success(try processor.process(
+                    markdown,
+                    correction: correction))
+            } catch {
+                guard isTransientCapacityFailure(error),
+                      capacityRetries < retryController.capacityDelays.count
+                else {
+                    return .failure(error, capacityRetries: capacityRetries)
+                }
+                retryController.sleep(retryController.capacityDelays[capacityRetries])
+                capacityRetries += 1
+            }
+        }
+    }
+
+    private static func isTransientCapacityFailure(_ error: any Error) -> Bool {
+        (error as? any TranscriptProcessorTransientError)?.isTransientCapacityFailure == true
+    }
+
+    private static func failureWarning(
+        _ error: any Error,
+        capacityRetries: Int
+    ) -> String {
+        guard capacityRetries > 0, isTransientCapacityFailure(error) else {
+            return error.localizedDescription
+        }
+        return error.localizedDescription
+            + " Automatic capacity retries exhausted after \(capacityRetries + 1) attempts."
+    }
+
+    private static func successOutcome(
+        _ result: TranscriptProcessingResult,
+        processor: any TranscriptProcessing,
+        attempts: Int,
+        attemptedAt: Date
+    ) -> ProcessingOutcome {
+        ProcessingOutcome(
+            markdown: TranscriptFormatter.markProcessed(
+                result.markdown,
+                by: processor.id),
+            topicSlug: result.topicSlug,
+            processorID: processor.id,
+            metadata: TranscriptProcessingMetadata(
+                processorID: processor.id,
+                phase: .succeeded,
+                attempts: attempts,
+                lastAttemptedAt: attemptedAt,
+                lastError: nil),
+            warning: nil)
+    }
+
+    private static func failureOutcome(
+        markdown: String,
+        processor: any TranscriptProcessing,
+        attempts: Int,
+        attemptedAt: Date,
+        warning: String
+    ) -> ProcessingOutcome {
+        ProcessingOutcome(
+            markdown: markdown,
+            metadata: TranscriptProcessingMetadata(
+                processorID: processor.id,
+                phase: .failed,
+                attempts: attempts,
+                lastAttemptedAt: attemptedAt,
+                lastError: warning),
+            warning: warning)
     }
 }

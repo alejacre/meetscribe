@@ -117,6 +117,116 @@ final class RecordingBackgroundWorkControllerTests: XCTestCase {
         XCTAssertNil(state.lastError)
     }
 
+    func testSuccessfulProcessingRetryRefreshesAndPublishes() async throws {
+        let root = try temporaryDirectory("background-processing-success")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try populatedSession(root: root)
+        let publication = LockedCounter()
+        let state = AppState()
+        let notifier = Notifier()
+        notifier.isEnabled = false
+        let controller = RecordingBackgroundWorkController(
+            state: state,
+            notifier: notifier,
+            transcriptionRunner: .init { _, _ in throw TestError.transcription },
+            processingRunner: .init { _, _ in
+                RecordingTranscriptionResult(
+                    finalSession: session,
+                    processingWarning: nil,
+                    processorID: "test-agent")
+            },
+            publicationRunner: .init { _, _ in
+                publication.increment()
+                return [PublicationResult(
+                    destinationID: "archive",
+                    errorDescription: nil)]
+            })
+        var refreshCount = 0
+        controller.onRecordingsChanged = { refreshCount += 1 }
+        var destinations = DestinationConfiguration()
+        destinations.sftp.enabled = true
+
+        controller.processTranscript(
+            session: session,
+            configuration: .init(
+                mlxWhisperPath: "/unused",
+                whisperModel: "test/model",
+                agentConfiguration: .disabled),
+            destinationConfiguration: destinations)
+
+        try await waitUntil {
+            state.transcribingCount == 0
+                && state.publishingCount == 0
+                && publication.value == 1
+        }
+        XCTAssertNil(state.lastError)
+        XCTAssertEqual(refreshCount, 2)
+    }
+
+    func testProcessingRetryWarningPreservesTranscriptAndRefreshes() async throws {
+        let root = try temporaryDirectory("background-processing-warning")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try populatedSession(root: root)
+        let state = AppState()
+        let notifier = Notifier()
+        notifier.isEnabled = false
+        let controller = RecordingBackgroundWorkController(
+            state: state,
+            notifier: notifier,
+            transcriptionRunner: .init { _, _ in throw TestError.transcription },
+            processingRunner: .init { _, _ in
+                RecordingTranscriptionResult(
+                    finalSession: session,
+                    processingWarning: "timestamps changed",
+                    processorID: nil)
+            },
+            publicationRunner: .init { _, _ in [] })
+        var refreshCount = 0
+        controller.onRecordingsChanged = { refreshCount += 1 }
+
+        controller.processTranscript(
+            session: session,
+            configuration: .init(
+                mlxWhisperPath: "/unused",
+                whisperModel: "test/model",
+                agentConfiguration: .disabled),
+            destinationConfiguration: DestinationConfiguration())
+
+        try await waitUntil { state.transcribingCount == 0 }
+        XCTAssertEqual(state.lastError, "timestamps changed")
+        XCTAssertEqual(refreshCount, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: session.noteURL.path))
+    }
+
+    func testProcessingRetryExecutionFailureIsActionable() async throws {
+        let root = try temporaryDirectory("background-processing-failure")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try populatedSession(root: root)
+        let state = AppState()
+        let notifier = Notifier()
+        notifier.isEnabled = false
+        let controller = RecordingBackgroundWorkController(
+            state: state,
+            notifier: notifier,
+            transcriptionRunner: .init { _, _ in throw TestError.transcription },
+            processingRunner: .init { _, _ in throw TestError.processing },
+            publicationRunner: .init { _, _ in [] })
+
+        controller.processTranscript(
+            session: session,
+            configuration: .init(
+                mlxWhisperPath: "/unused",
+                whisperModel: "test/model",
+                agentConfiguration: .disabled),
+            destinationConfiguration: DestinationConfiguration())
+
+        try await waitUntil { state.transcribingCount == 0 }
+        XCTAssertEqual(
+            state.lastError,
+            "Transcript processing failed: processing failed")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: session.noteURL.path))
+    }
+
     func testPublicationFailureSetsWarningAndClearErrorRemovesIt() async throws {
         let root = try temporaryDirectory("background-publication-failure")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -214,9 +324,15 @@ final class RecordingBackgroundWorkControllerTests: XCTestCase {
 
     private enum TestError: Error, LocalizedError {
         case transcription
+        case processing
 
         var errorDescription: String? {
-            "transcription failed"
+            switch self {
+            case .transcription:
+                "transcription failed"
+            case .processing:
+                "processing failed"
+            }
         }
     }
 

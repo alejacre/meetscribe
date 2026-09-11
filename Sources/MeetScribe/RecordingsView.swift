@@ -141,17 +141,20 @@ struct RecordingsView: View {
     @FocusState private var searchFocused: Bool
     private let rootOverride: URL?
     private let onRetryTranscription: (URL) -> Void
+    private let onRetryProcessing: (URL) -> Void
     private let onRetryPublication: (URL) -> Void
 
     init(
         state: AppState,
         root: URL? = nil,
         onRetryTranscription: @escaping (URL) -> Void = { _ in },
+        onRetryProcessing: @escaping (URL) -> Void = { _ in },
         onRetryPublication: @escaping (URL) -> Void = { _ in }
     ) {
         _state = ObservedObject(wrappedValue: state)
         rootOverride = root
         self.onRetryTranscription = onRetryTranscription
+        self.onRetryProcessing = onRetryProcessing
         self.onRetryPublication = onRetryPublication
         _model = StateObject(wrappedValue: RecordingsViewModel(
             root: root ?? Settings().outputFolder))
@@ -280,6 +283,9 @@ struct RecordingsView: View {
                 TranscriptDetailView(
                     record: record,
                     document: document,
+                    onRetryProcessing: {
+                        onRetryProcessing(record.noteURL)
+                    },
                     onRetryPublication: {
                         onRetryPublication(record.noteURL)
                     })
@@ -395,6 +401,7 @@ struct RecordingRow: View {
 struct TranscriptDetailView: View {
     let record: RecordingRecord
     let document: TranscriptDocument
+    var onRetryProcessing: () -> Void = {}
     var onRetryPublication: () -> Void = {}
 
     var body: some View {
@@ -415,6 +422,18 @@ struct TranscriptDetailView: View {
                         systemImage: "externaldrive.badge.exclamationmark")
                         .foregroundStyle(.orange)
                     Button("Retry failed exports", action: onRetryPublication)
+                }
+                if record.needsTranscriptProcessing,
+                   Settings().agentConfiguration.provider != .disabled
+                {
+                    Label(
+                        record.manifest?.transcript?.processing?.lastError
+                            ?? "This transcript has not been processed by the configured agent.",
+                        systemImage: "wand.and.stars.inverse")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .textSelection(.enabled)
+                    Button("Retry transcript agent", action: onRetryProcessing)
                 }
                 Divider()
                 if let summary = document.summary {

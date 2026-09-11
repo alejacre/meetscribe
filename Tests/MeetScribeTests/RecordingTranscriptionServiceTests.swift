@@ -76,25 +76,21 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             start: Date(),
             appName: nil)
         try session.createFolder()
-        let configuration = RecordingTranscriptionConfiguration(
-            mlxWhisperPath: "/unused",
-            whisperModel: "test/model",
-            agentConfiguration: AgentConfiguration(
-                provider: .customCommand,
-                customExecutable: "/missing/transcript-agent",
-                customArguments: [],
-                customPrompt: "",
-                inheritEnvironment: false))
+        let configuration = agentConfiguration()
         let tracks = RecordingTrackTranscriber { _, _ in
             TranscriptionTracks(
                 mic: [WhisperSegment(start: 0, end: 1, text: "Raw words")],
                 system: [])
         }
+        let delays = RetryDelayRecorder()
 
         let result = try RecordingTranscriptionService.run(
             session: session,
             configuration: configuration,
-            trackTranscriber: tracks)
+            trackTranscriber: tracks,
+            processorFactory: testProcessorFactory(
+                executable: URL(fileURLWithPath: "/missing/transcript-agent")),
+            retryController: testRetryController(delays))
 
         let markdown = try String(
             contentsOf: result.finalSession.noteURL,
@@ -104,12 +100,13 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         XCTAssertTrue(markdown.contains("Raw words"))
         XCTAssertEqual(
             result.processingWarning,
-            CommandTranscriptProcessor.ProcessorError.missingExecutable.errorDescription)
+            TestCommandTranscriptProcessor.ProcessorError.missingExecutable.errorDescription)
         XCTAssertEqual(manifest.lifecycle, .ready)
         XCTAssertNil(manifest.transcript?.processorID)
+        XCTAssertEqual(delays.values, [])
     }
 
-    func testRunKeepsProvisionalNameAndWarnsWhenAgentOmitsTopic() throws {
+    func testRunUsesLocalTopicWhenAgentOmitsTopic() throws {
         let root = try temporaryDirectory("transcription-agent-missing-topic")
         defer { try? FileManager.default.removeItem(at: root) }
         let executable = root.appendingPathComponent("missing-topic-agent")
@@ -139,15 +136,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             start: Date(timeIntervalSince1970: 1_777_003_200),
             appName: "zoom")
         try session.createFolder()
-        let configuration = RecordingTranscriptionConfiguration(
-            mlxWhisperPath: "/unused",
-            whisperModel: "test/model",
-            agentConfiguration: AgentConfiguration(
-                provider: .customCommand,
-                customExecutable: executable.path,
-                customArguments: [],
-                customPrompt: "",
-                inheritEnvironment: false))
+        let configuration = agentConfiguration()
         let tracks = RecordingTrackTranscriber { _, _ in
             TranscriptionTracks(
                 mic: [WhisperSegment(start: 0, end: 1, text: "Raw words")],
@@ -157,7 +146,8 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         let result = try RecordingTranscriptionService.run(
             session: session,
             configuration: configuration,
-            trackTranscriber: tracks)
+            trackTranscriber: tracks,
+            processorFactory: testProcessorFactory(executable: executable))
 
         let markdown = try String(
             contentsOf: result.finalSession.noteURL,
@@ -165,12 +155,358 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         let manifest = try RecordingManifestStore.load(
             from: result.finalSession.manifestURL)
         XCTAssertEqual(result.finalSession.basename, "2026-04-24-raw-words")
-        XCTAssertEqual(
-            result.processingWarning,
-            CommandTranscriptProcessor.ProcessorError.missingTopic.errorDescription)
+        XCTAssertNil(result.processingWarning)
         XCTAssertTrue(markdown.contains("Raw words"))
-        XCTAssertFalse(markdown.contains("## Summary"))
-        XCTAssertNil(manifest.transcript?.processorID)
+        XCTAssertTrue(markdown.contains("## Summary"))
+        XCTAssertTrue(markdown.contains("cleaned=true, processor=test-command"))
+        XCTAssertEqual(result.processorID, "test-command")
+        XCTAssertEqual(manifest.transcript?.processorID, "test-command")
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
+        XCTAssertEqual(manifest.transcript?.processing?.attempts, 1)
+        XCTAssertNil(manifest.transcript?.processing?.lastError)
+    }
+
+    func testRunPersistsProcessedTranscriptWhenNoTopicCanBeDerived() throws {
+        let root = try temporaryDirectory("transcription-agent-no-topics")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(
+            root: root,
+            start: Date(timeIntervalSince1970: 1_777_003_200),
+            appName: "zoom")
+        try session.createFolder()
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: agentConfiguration(),
+            trackTranscriber: RecordingTrackTranscriber { _, _ in
+                TranscriptionTracks(mic: [], system: [])
+            },
+            processorFactory: RecordingTranscriptProcessorFactory { _ in
+                TopiclessTestTranscriptProcessor()
+            })
+
+        let markdown = try String(
+            contentsOf: result.finalSession.noteURL,
+            encoding: .utf8)
+        let manifest = try RecordingManifestStore.load(
+            from: result.finalSession.manifestURL)
+        XCTAssertEqual(result.finalSession.noteURL, session.noteURL)
+        XCTAssertTrue(markdown.contains("## Summary"))
+        XCTAssertTrue(markdown.contains("cleaned=true, processor=topicless-test"))
+        XCTAssertEqual(result.processorID, "topicless-test")
+        XCTAssertNil(result.processingWarning)
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
+        XCTAssertEqual(manifest.transcript?.processing?.attempts, 1)
+    }
+
+    func testRunRetriesContractFailureOnceAndPersistsSuccess() throws {
+        let root = try temporaryDirectory("transcription-agent-auto-retry")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("retrying-agent")
+        let countFile = root.appendingPathComponent("attempts")
+        let script = """
+            #!/bin/sh
+            count=0
+            if [ -f "\(countFile.path)" ]; then count=$(cat "\(countFile.path)"); fi
+            count=$((count + 1))
+            printf '%s' "$count" > "\(countFile.path)"
+            if [ "$count" -eq 1 ]; then
+                cat
+            else
+                /usr/bin/awk '
+                    BEGIN { print "<!-- topic: recovered-topic -->" }
+                    {
+                        print
+                        if ($0 == "---") {
+                            frontmatterMarkers++
+                            if (frontmatterMarkers == 2) {
+                                print ""
+                                print "## Summary"
+                                print ""
+                                print "Raw words."
+                            }
+                        }
+                    }
+                '
+            fi
+            """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o700))],
+            ofItemAtPath: executable.path)
+        let session = RecordingSession(
+            root: root,
+            start: Date(timeIntervalSince1970: 1_777_003_200),
+            appName: "zoom")
+        try session.createFolder()
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: agentConfiguration(),
+            trackTranscriber: testTracks(),
+            processorFactory: testProcessorFactory(executable: executable))
+
+        let manifest = try RecordingManifestStore.load(
+            from: result.finalSession.manifestURL)
+        XCTAssertEqual(result.finalSession.basename, "2026-04-24-recovered-topic")
+        XCTAssertEqual(result.processorID, "test-command")
+        XCTAssertNil(result.processingWarning)
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
+        XCTAssertEqual(manifest.transcript?.processing?.attempts, 2)
+        XCTAssertNil(manifest.transcript?.processing?.lastError)
+        XCTAssertEqual(try String(contentsOf: countFile, encoding: .utf8), "2")
+    }
+
+    func testRunRetriesTransientCapacityWithBackoffAndPersistsSuccess() throws {
+        let root = try temporaryDirectory("transcription-capacity-retry")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(
+            root: root,
+            start: Date(timeIntervalSince1970: 1_777_003_200),
+            appName: "zoom")
+        try session.createFolder()
+        let processor = CapacityTestTranscriptProcessor(failuresBeforeSuccess: 2)
+        let delays = RetryDelayRecorder()
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: agentConfiguration(),
+            trackTranscriber: testTracks(),
+            processorFactory: RecordingTranscriptProcessorFactory { _ in processor },
+            retryController: testRetryController(delays))
+
+        let manifest = try RecordingManifestStore.load(
+            from: result.finalSession.manifestURL)
+        XCTAssertEqual(result.finalSession.basename, "2026-04-24-capacity-recovered")
+        XCTAssertEqual(result.processorID, "capacity-test")
+        XCTAssertNil(result.processingWarning)
+        XCTAssertEqual(processor.attemptCount, 3)
+        XCTAssertEqual(delays.values, [5, 20])
+        XCTAssertEqual(manifest.transcript?.processing?.attempts, 3)
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
+    }
+
+    func testRunStopsAfterCapacityRetryBudgetIsExhausted() throws {
+        let root = try temporaryDirectory("transcription-capacity-exhausted")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(
+            root: root,
+            start: Date(timeIntervalSince1970: 1_777_003_200),
+            appName: "zoom")
+        try session.createFolder()
+        let processor = CapacityTestTranscriptProcessor(failuresBeforeSuccess: 10)
+        let delays = RetryDelayRecorder()
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: agentConfiguration(),
+            trackTranscriber: testTracks(),
+            processorFactory: RecordingTranscriptProcessorFactory { _ in processor },
+            retryController: testRetryController(delays))
+
+        let manifest = try RecordingManifestStore.load(
+            from: result.finalSession.manifestURL)
+        XCTAssertNil(result.processorID)
+        XCTAssertTrue(result.processingWarning?.contains(
+            "Automatic capacity retries exhausted after 4 attempts.") == true)
+        XCTAssertEqual(processor.attemptCount, 4)
+        XCTAssertEqual(delays.values, [5, 20, 60])
+        XCTAssertEqual(manifest.transcript?.processing?.attempts, 4)
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .failed)
+    }
+
+    func testRunRepairsContentLossWithoutRetryingAgent() throws {
+        let root = try temporaryDirectory("transcription-agent-content-repair")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("lossy-agent")
+        let countFile = root.appendingPathComponent("attempts")
+        let script = """
+            #!/bin/sh
+            count=0
+            if [ -f "\(countFile.path)" ]; then count=$(cat "\(countFile.path)"); fi
+            count=$((count + 1))
+            printf '%s' "$count" > "\(countFile.path)"
+            /usr/bin/awk '
+                BEGIN { print "<!-- topic: recovered-content -->" }
+                {
+                    if (index($0, "[00:00:00] **Me:**") == 1) {
+                        print "[00:00:00] **Me:** We reviewed the launch plan."
+                        next
+                    }
+                    print
+                    if ($0 == "---") {
+                        frontmatterMarkers++
+                        if (frontmatterMarkers == 2) {
+                            print ""
+                            print "## Summary"
+                            print ""
+                            print "The team reviewed the launch plan and operational readiness."
+                        }
+                    }
+                }
+            '
+            """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o700))],
+            ofItemAtPath: executable.path)
+        let session = RecordingSession(
+            root: root,
+            start: Date(timeIntervalSince1970: 1_777_003_200),
+            appName: "zoom")
+        try session.createFolder()
+        let originalTurn = "We reviewed the launch plan customer migration rollback monitoring "
+            + "and ownership."
+        let context = "The team confirmed testing documentation support staffing release timing "
+            + "readiness dependencies risks customer communications approvals metrics dashboards "
+            + "escalation training and operations."
+        let tracks = RecordingTrackTranscriber { _, _ in
+            TranscriptionTracks(
+                mic: [WhisperSegment(start: 0, end: 1, text: originalTurn)],
+                system: [WhisperSegment(start: 3, end: 4, text: context)])
+        }
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: agentConfiguration(),
+            trackTranscriber: tracks,
+            processorFactory: testProcessorFactory(executable: executable))
+
+        let markdown = try String(
+            contentsOf: result.finalSession.noteURL,
+            encoding: .utf8)
+        let manifest = try RecordingManifestStore.load(
+            from: result.finalSession.manifestURL)
+        XCTAssertEqual(result.finalSession.basename, "2026-04-24-recovered-content")
+        XCTAssertEqual(result.processorID, "test-command")
+        XCTAssertNil(result.processingWarning)
+        XCTAssertTrue(markdown.contains("[00:00:00] **Me:** \(originalTurn)"))
+        XCTAssertTrue(markdown.contains("## Summary"))
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
+        XCTAssertEqual(manifest.transcript?.processing?.attempts, 1)
+        XCTAssertEqual(try String(contentsOf: countFile, encoding: .utf8), "1")
+    }
+
+    func testRetryProcessingUsesExistingMarkdownWithoutRunningWhisper() throws {
+        let root = try temporaryDirectory("transcript-processing-retry")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("valid-agent")
+        try makeValidAgent(at: executable)
+        let session = RecordingSession(
+            root: root,
+            start: Date(timeIntervalSince1970: 1_777_003_200),
+            appName: "zoom")
+        try session.createFolder()
+        let rawMarkdown = TranscriptFormatter.format(
+            mic: [WhisperSegment(start: 0, end: 1, text: "Raw words")],
+            system: [],
+            header: .init(
+                date: "2026-04-24",
+                app: "zoom",
+                duration: "00:00:01",
+                model: "test/model"))
+        try rawMarkdown.write(
+            to: session.noteURL,
+            atomically: true,
+            encoding: .utf8)
+        let rawJSON = Data("raw-transcript-sentinel".utf8)
+        try rawJSON.write(to: session.transcriptJSON)
+        try RecordingManifestStore.update(at: session.manifestURL) { manifest in
+            manifest.lifecycle = .ready
+            manifest.transcript = TranscriptRunMetadata(
+                completedAt: Date(),
+                model: "test/model",
+                processing: TranscriptProcessingMetadata(
+                    processorID: "test-command",
+                    phase: .failed,
+                    attempts: 2,
+                    lastAttemptedAt: Date(),
+                    lastError: "previous failure"))
+        }
+
+        let result = try RecordingTranscriptionService.retryProcessing(
+            session: session,
+            configuration: agentConfiguration(),
+            processorFactory: testProcessorFactory(executable: executable))
+
+        let manifest = try RecordingManifestStore.load(
+            from: result.finalSession.manifestURL)
+        XCTAssertEqual(result.finalSession.basename, "2026-04-24-planning")
+        XCTAssertEqual(result.processorID, "test-command")
+        XCTAssertEqual(manifest.transcript?.processing?.attempts, 3)
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
+        XCTAssertEqual(try Data(contentsOf: result.finalSession.transcriptJSON), rawJSON)
+    }
+
+    func testRetryProcessingWritesSafeTranscriptWithoutTopicToExistingNote() throws {
+        let root = try temporaryDirectory("transcript-processing-retry-no-topic")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("agent-without-topic")
+        let script = """
+            #!/bin/sh
+            /usr/bin/awk '
+                {
+                    print
+                    if ($0 == "---") {
+                        frontmatterMarkers++
+                        if (frontmatterMarkers == 2) {
+                            print ""
+                            print "## Summary"
+                            print ""
+                            print "Raw words."
+                        }
+                    }
+                }
+            '
+            """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o700))],
+            ofItemAtPath: executable.path)
+        let session = RecordingSession(
+            root: root,
+            start: Date(timeIntervalSince1970: 1_777_003_200),
+            appName: "zoom")
+        try session.createFolder()
+        let rawMarkdown = TranscriptFormatter.format(
+            mic: [WhisperSegment(start: 0, end: 1, text: "Raw words")],
+            system: [],
+            header: .init(
+                date: "2026-04-24",
+                app: "zoom",
+                duration: "00:00:01",
+                model: "test/model"))
+        try rawMarkdown.write(
+            to: session.noteURL,
+            atomically: true,
+            encoding: .utf8)
+        try RecordingManifestStore.update(at: session.manifestURL) { manifest in
+            manifest.lifecycle = .ready
+            manifest.transcript = TranscriptRunMetadata(
+                completedAt: Date(),
+                model: "test/model",
+                processing: TranscriptProcessingMetadata(
+                    processorID: "test-command",
+                    phase: .failed,
+                    attempts: 2,
+                    lastAttemptedAt: Date(),
+                    lastError: "previous failure"))
+        }
+
+        let result = try RecordingTranscriptionService.retryProcessing(
+            session: session,
+            configuration: agentConfiguration(),
+            processorFactory: testProcessorFactory(executable: executable))
+
+        let markdown = try String(contentsOf: session.noteURL, encoding: .utf8)
+        let manifest = try RecordingManifestStore.load(from: session.manifestURL)
+        XCTAssertEqual(result.finalSession.noteURL, session.noteURL)
+        XCTAssertTrue(markdown.contains("## Summary"))
+        XCTAssertTrue(markdown.contains("cleaned=true, processor=test-command"))
+        XCTAssertEqual(result.processorID, "test-command")
+        XCTAssertNil(result.processingWarning)
+        XCTAssertEqual(manifest.transcript?.processing?.attempts, 3)
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
     }
 
     func testRunUsesLocalTopicWhenAgentIsDisabled() throws {
@@ -234,7 +570,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             start: Date(timeIntervalSince1970: 1_777_003_200),
             appName: "zoom")
         try session.createFolder()
-        let configuration = agentConfiguration(executable: executable)
+        let configuration = agentConfiguration()
         let tracks = testTracks()
         let finalizer = RecordingFinalizerRunner { _, _ in
             throw TestError.renameFailed
@@ -244,6 +580,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             session: session,
             configuration: configuration,
             trackTranscriber: tracks,
+            processorFactory: testProcessorFactory(executable: executable),
             finalizer: finalizer)
 
         let markdown = try String(contentsOf: session.noteURL, encoding: .utf8)
@@ -269,8 +606,9 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
 
         let result = try RecordingTranscriptionService.run(
             session: session,
-            configuration: agentConfiguration(executable: executable),
-            trackTranscriber: testTracks())
+            configuration: agentConfiguration(),
+            trackTranscriber: testTracks(),
+            processorFactory: testProcessorFactory(executable: executable))
 
         let markdown = try String(
             contentsOf: result.finalSession.noteURL,
@@ -279,22 +617,33 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             from: result.finalSession.manifestURL)
         XCTAssertEqual(result.finalSession.basename, "2026-04-24-planning")
         XCTAssertTrue(markdown.contains("## Summary"))
-        XCTAssertTrue(markdown.contains("cleaned=true, processor=custom-command"))
-        XCTAssertEqual(result.processorID, "custom-command")
-        XCTAssertEqual(manifest.transcript?.processorID, "custom-command")
+        XCTAssertTrue(markdown.contains("cleaned=true, processor=test-command"))
+        XCTAssertEqual(result.processorID, "test-command")
+        XCTAssertEqual(manifest.transcript?.processorID, "test-command")
         XCTAssertFalse(FileManager.default.fileExists(atPath: session.noteURL.path))
     }
 
-    private func agentConfiguration(executable: URL) -> RecordingTranscriptionConfiguration {
+    private func agentConfiguration() -> RecordingTranscriptionConfiguration {
         RecordingTranscriptionConfiguration(
             mlxWhisperPath: "/unused",
             whisperModel: "test/model",
-            agentConfiguration: AgentConfiguration(
-                provider: .customCommand,
-                customExecutable: executable.path,
-                customArguments: [],
-                customPrompt: "",
-                inheritEnvironment: false))
+            agentConfiguration: .kiroCLI)
+    }
+
+    private func testProcessorFactory(
+        executable: URL
+    ) -> RecordingTranscriptProcessorFactory {
+        RecordingTranscriptProcessorFactory { _ in
+            TestCommandTranscriptProcessor(executable: executable)
+        }
+    }
+
+    private func testRetryController(
+        _ recorder: RetryDelayRecorder
+    ) -> TranscriptProcessingRetryController {
+        TranscriptProcessingRetryController(
+            capacityDelays: [5, 20, 60],
+            sleep: recorder.record)
     }
 
     private func testTracks() -> RecordingTrackTranscriber {
@@ -347,5 +696,128 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         var errorDescription: String? {
             "rename failed"
         }
+    }
+}
+
+private struct TestCommandTranscriptProcessor: TranscriptProcessing {
+    let id = "test-command"
+    let executable: URL
+
+    enum ProcessorError: Error, LocalizedError, Equatable, TranscriptProcessorRetryableError {
+        case missingExecutable
+        case invalidOutput(TranscriptValidationFailure)
+
+        var errorDescription: String? {
+            switch self {
+            case .missingExecutable:
+                "The test transcript processor is unavailable."
+            case .invalidOutput(let failure):
+                "The test transcript processor returned unsafe Markdown: \(failure.localizedDescription)."
+            }
+        }
+
+        var retryInstruction: String {
+            switch self {
+            case .invalidOutput(let failure):
+                "Correct this validation failure: \(failure.localizedDescription)."
+            case .missingExecutable:
+                ""
+            }
+        }
+    }
+
+    func process(
+        _ markdown: String,
+        correction: String?
+    ) throws -> TranscriptProcessingResult? {
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw ProcessorError.missingExecutable
+        }
+        let output = try Subprocess.run(
+            executable.path,
+            correction.map { [$0] } ?? [],
+            stdin: markdown,
+            timeout: TranscriptProcessorSupport.timeout(for: markdown),
+            environment: Subprocess.restrictedEnvironment)
+        let (slug, body) = TranscriptProcessorSupport.extractTopic(output)
+        switch TranscriptProcessorSupport.safeProcessedTranscript(
+            original: markdown,
+            processed: body)
+        {
+        case .success(let repaired):
+            return TranscriptProcessingResult(
+                markdown: repaired,
+                topicSlug: slug)
+        case .failure(let failure):
+            throw ProcessorError.invalidOutput(failure)
+        }
+    }
+}
+
+private final class CapacityTestTranscriptProcessor: TranscriptProcessing, @unchecked Sendable {
+    let id = "capacity-test"
+    private let lock = NSLock()
+    private var failuresRemaining: Int
+    private var attempts = 0
+
+    init(failuresBeforeSuccess: Int) {
+        failuresRemaining = failuresBeforeSuccess
+    }
+
+    var attemptCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return attempts
+    }
+
+    func process(
+        _ markdown: String,
+        correction: String?
+    ) throws -> TranscriptProcessingResult? {
+        lock.lock()
+        attempts += 1
+        let shouldFail = failuresRemaining > 0
+        if shouldFail { failuresRemaining -= 1 }
+        lock.unlock()
+        if shouldFail {
+            throw KiroCleaner.CleanError.transientCapacity("simulated capacity limit")
+        }
+        return TranscriptProcessingResult(
+            markdown: markdown.replacingOccurrences(
+                of: "## Transcript",
+                with: "## Summary\n\nRecovered after capacity.\n\n## Transcript"),
+            topicSlug: "capacity-recovered")
+    }
+}
+
+private struct TopiclessTestTranscriptProcessor: TranscriptProcessing {
+    let id = "topicless-test"
+
+    func process(
+        _ markdown: String,
+        correction: String?
+    ) throws -> TranscriptProcessingResult? {
+        TranscriptProcessingResult(
+            markdown: markdown.replacingOccurrences(
+                of: "## Transcript",
+                with: "## Summary\n\nNo speech was detected.\n\n## Transcript"),
+            topicSlug: nil)
+    }
+}
+
+private final class RetryDelayRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [TimeInterval] = []
+
+    var values: [TimeInterval] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    func record(_ delay: TimeInterval) {
+        lock.lock()
+        recorded.append(delay)
+        lock.unlock()
     }
 }

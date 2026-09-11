@@ -19,4 +19,20 @@ final class TranscriptTopicSuggesterTests: XCTestCase {
     func testEmptyOrFillerOnlyTextHasNoTopic() {
         XCTAssertNil(TranscriptTopicSuggester.slug("okay yeah thank you"))
     }
+
+    func testConversationalEnglishFragmentDoesNotBecomeTopic() {
+        XCTAssertEqual(
+            TranscriptTopicSuggester.slug(
+                "Not all ideas are ready. Analytics operating model. "
+                    + "Review the analytics operating model."),
+            "analytics-operating")
+    }
+
+    func testRepeatedSpanishFillerDoesNotBecomeTopic() {
+        XCTAssertEqual(
+            TranscriptTopicSuggester.slug(
+                "Vale, más más. Revisamos el onboarding institucional. "
+                    + "El onboarding institucional necesita pruebas."),
+            "onboarding-institucional")
+    }
 }
