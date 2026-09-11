@@ -168,10 +168,63 @@ struct Transcriber {
             let language: String?
             let segments: [WhisperSegment]
         }
-        let root = try JSONDecoder().decode(Root.self, from: data)
+        let root = try JSONDecoder().decode(
+            Root.self,
+            from: sanitizeNonFiniteNumbers(data))
         return DetectedTranscript(
             segments: root.segments,
             language: normalizedLanguage(root.language))
+    }
+
+    /// mlx_whisper writes its output with Python's `json` module, which emits bare
+    /// `NaN` / `Infinity` / `-Infinity` for non-finite floats (observed: `avg_logprob`
+    /// on hallucinated segments of a near-silent microphone track). That is not valid
+    /// JSON, so Foundation rejects the whole file and the recording is marked failed
+    /// even though every segment we care about is intact. Replace such tokens with
+    /// `null`, but only outside string literals so transcript text is never touched.
+    static func sanitizeNonFiniteNumbers(_ data: Data) -> Data {
+        let bytes = [UInt8](data)
+        var output = [UInt8]()
+        output.reserveCapacity(bytes.count)
+        var index = 0
+        var inString = false
+        var escaped = false
+        let tokens: [[UInt8]] = [
+            Array("-Infinity".utf8),
+            Array("Infinity".utf8),
+            Array("NaN".utf8),
+        ]
+        let null = Array("null".utf8)
+
+        while index < bytes.count {
+            let byte = bytes[index]
+            if inString {
+                output.append(byte)
+                if escaped {
+                    escaped = false
+                } else if byte == UInt8(ascii: "\\") {
+                    escaped = true
+                } else if byte == UInt8(ascii: "\"") {
+                    inString = false
+                }
+                index += 1
+                continue
+            }
+            if byte == UInt8(ascii: "\"") {
+                inString = true
+                output.append(byte)
+                index += 1
+                continue
+            }
+            if let token = tokens.first(where: { bytes[index...].starts(with: $0) }) {
+                output.append(contentsOf: null)
+                index += token.count
+                continue
+            }
+            output.append(byte)
+            index += 1
+        }
+        return Data(output)
     }
 
     private static func needsLanguageRetry(
