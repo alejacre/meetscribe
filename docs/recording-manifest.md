@@ -16,7 +16,10 @@ recording -> recorded -> transcribing -> ready
 - `recorded`: capture and mix completed.
 - `transcribing`: local Whisper work is running.
 - `ready`: the local Markdown note is complete.
-- `failed`: capture, mix, or transcription needs attention.
+- `failed`: capture, mix, or transcription needs attention. `failure` records
+  when it happened, the stage (`capture` or `transcription`), and the error
+  message, so the cause survives an app restart. It is cleared when a retry
+  starts.
 
 ## Transcript processing
 

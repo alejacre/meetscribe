@@ -125,6 +125,7 @@ enum RecordingTranscriptionService {
         try session.ensureManifest()
         try RecordingManifestStore.update(at: session.manifestURL) { manifest in
             manifest.lifecycle = .transcribing
+            manifest.failure = nil
         }
 
         let tracks = try trackTranscriber.transcribe(session, configuration)

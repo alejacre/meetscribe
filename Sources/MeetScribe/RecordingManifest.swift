@@ -53,6 +53,20 @@ struct TranscriptProcessingMetadata: Codable, Equatable, Sendable {
     var lastError: String?
 }
 
+/// Why a recording entered the `failed` lifecycle. Persisted so failures stay
+/// diagnosable after the in-memory error banner is gone; cleared when a retry
+/// starts.
+struct RecordingFailureMetadata: Codable, Equatable, Sendable {
+    var occurredAt: Date
+    var stage: Stage
+    var message: String
+
+    enum Stage: String, Codable, Sendable {
+        case capture
+        case transcription
+    }
+}
+
 struct DestinationPublication: Codable, Equatable, Identifiable, Sendable {
     var destinationID: String
     var configurationFingerprint: String
@@ -74,6 +88,7 @@ struct RecordingManifest: Codable, Equatable, Sendable {
     var source: RecordingSourceMetadata
     var lifecycle: RecordingLifecycle
     var transcript: TranscriptRunMetadata?
+    var failure: RecordingFailureMetadata?
     var publicationRequestedAt: Date?
     var destinations: [DestinationPublication]
 

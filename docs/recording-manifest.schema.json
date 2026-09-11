@@ -112,6 +112,30 @@
         }
       }
     },
+    "failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "occurredAt",
+        "stage",
+        "message"
+      ],
+      "properties": {
+        "occurredAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "stage": {
+          "enum": [
+            "capture",
+            "transcription"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
     "publicationRequestedAt": {
       "type": "string",
       "format": "date-time"

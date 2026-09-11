@@ -302,7 +302,8 @@ final class RecordingCoordinator: ObservableObject {
             state.lastError = RecordingBackgroundWorkController.failureDescription(
                 error,
                 session: s,
-                endedAt: Date())
+                endedAt: Date(),
+                stage: .capture)
             notifier.notify(title: "Recording failed", body: "Audio may be recoverable in Recent recordings.",
                             category: "TRANSCRIBE_FAILED", userInfo: ["notePath": s.noteURL.path])
         }

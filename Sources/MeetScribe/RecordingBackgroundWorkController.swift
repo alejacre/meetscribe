@@ -138,14 +138,20 @@ final class RecordingBackgroundWorkController {
     nonisolated static func failureDescription(
         _ error: Error,
         session: RecordingSession,
-        endedAt: Date? = nil
+        endedAt: Date? = nil,
+        stage: RecordingFailureMetadata.Stage = .transcription
     ) -> String {
+        let message = error.localizedDescription
         do {
             try RecordingManifestStore.update(at: session.manifestURL) { manifest in
                 if let endedAt { manifest.endedAt = endedAt }
                 manifest.lifecycle = .failed
+                manifest.failure = RecordingFailureMetadata(
+                    occurredAt: Date(),
+                    stage: stage,
+                    message: message)
             }
-            return error.localizedDescription
+            return message
         } catch let persistenceError {
             return error.localizedDescription
                 + " Recovery state could not be saved: "

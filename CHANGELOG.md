@@ -30,6 +30,9 @@ The project follows semantic versioning once public releases begin.
 
 ### Fixed
 
+- Whisper output containing Python-style `NaN`/`Infinity` values no longer fails the whole transcription
+- Transcription and capture failures persist their reason in the manifest and show it in the recordings browser
+- Test suites no longer leave `test.meetscribe.*` preference files in `~/Library/Preferences`
 - Microphone capture no longer takes over a Bluetooth headset's call audio route
 - Safe Kiro cleanup no longer fails or retries when the model omits a topic name
 - Subprocess completion no longer waits indefinitely when a descendant retains an output pipe

@@ -44,6 +44,33 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         XCTAssertNil(result.processingWarning)
     }
 
+    func testRunClearsPreviousFailureOnRetry() throws {
+        let root = try temporaryDirectory("transcription-retry-clears-failure")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(root: root, start: Date(), appName: "zoom")
+        try session.createFolder()
+        try RecordingManifestStore.update(at: session.manifestURL) { manifest in
+            manifest.lifecycle = .failed
+            manifest.failure = RecordingFailureMetadata(
+                occurredAt: Date(),
+                stage: .transcription,
+                message: "mlx_whisper exited with status 1")
+        }
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: RecordingTranscriptionConfiguration(
+                mlxWhisperPath: "/unused",
+                whisperModel: "test/model",
+                agentConfiguration: .disabled),
+            trackTranscriber: testTracks())
+
+        let manifest = try RecordingManifestStore.load(
+            from: result.finalSession.manifestURL)
+        XCTAssertEqual(manifest.lifecycle, .ready)
+        XCTAssertNil(manifest.failure)
+    }
+
     func testRunAppliesOptInSourceTrackRetention() throws {
         let root = try temporaryDirectory("transcription-retention")
         defer { try? FileManager.default.removeItem(at: root) }

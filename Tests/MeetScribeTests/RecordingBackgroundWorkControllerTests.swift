@@ -75,6 +75,35 @@ final class RecordingBackgroundWorkControllerTests: XCTestCase {
                 "Recovery state could not be saved") == true)
     }
 
+    func testTranscriptionFailurePersistsReasonInManifest() async throws {
+        let root = try temporaryDirectory("background-failure-reason")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try populatedSession(root: root)
+        let state = AppState()
+        let notifier = Notifier()
+        notifier.isEnabled = false
+        let controller = RecordingBackgroundWorkController(
+            state: state,
+            notifier: notifier,
+            transcriptionRunner: .init { _, _ in throw TestError.transcription },
+            publicationRunner: .init { _, _ in [] })
+
+        controller.transcribe(
+            session: session,
+            configuration: .init(
+                mlxWhisperPath: "/unused",
+                whisperModel: "test/model",
+                agentConfiguration: .disabled),
+            destinationConfiguration: DestinationConfiguration())
+
+        try await waitUntil { state.transcribingCount == 0 }
+        let manifest = try RecordingManifestStore.load(from: session.manifestURL)
+        XCTAssertEqual(manifest.lifecycle, .failed)
+        XCTAssertEqual(manifest.failure?.stage, .transcription)
+        XCTAssertEqual(manifest.failure?.message, "transcription failed")
+        XCTAssertNotNil(manifest.failure?.occurredAt)
+    }
+
     func testSuccessfulTranscriptionStartsConfiguredPublication() async throws {
         let root = try temporaryDirectory("background-publication")
         defer { try? FileManager.default.removeItem(at: root) }

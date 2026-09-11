@@ -293,7 +293,12 @@ struct RecordingsView: View {
                 ContentUnavailableView {
                     Label("Transcript unavailable", systemImage: "waveform.badge.exclamationmark")
                 } description: {
-                    Text("The audio is retained locally. Retry transcription from the menu bar.")
+                    if let failure = record.manifest?.failure {
+                        Text(
+                            "\(failure.message)\n\nThe audio is retained locally. Retry transcription from the menu bar.")
+                    } else {
+                        Text("The audio is retained locally. Retry transcription from the menu bar.")
+                    }
                 } actions: {
                     Button("Retry transcription") {
                         onRetryTranscription(record.noteURL)
