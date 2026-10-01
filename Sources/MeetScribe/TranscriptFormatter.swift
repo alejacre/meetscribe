@@ -24,18 +24,36 @@ enum TranscriptFormatter {
     /// picked up by the microphone when the user is not wearing headphones).
     /// A mic segment is echo when it overlaps a system segment in time (with slack)
     /// and its normalized text is contained in  -  or nearly identical to  -  that
-    /// system segment's text. The system track is authoritative for remote speech.
+    /// system segment's text. Whisper splits the two tracks at different points, so
+    /// a mic fragment can straddle two system segments: it is also echo when it is
+    /// contained in the joined text of all system segments it overlaps. The system
+    /// track is authoritative for remote speech.
     static func suppressEcho(mic: [WhisperSegment], system: [WhisperSegment]) -> [WhisperSegment] {
         guard !system.isEmpty else { return mic }
         return mic.filter { m in
-            let mText = normalize(m.text)
+            let mText = echoNormalize(m.text)
             guard !mText.isEmpty else { return true }
-            for s in system {
-                guard m.start < s.end + echoTimeSlack, m.end > s.start - echoTimeSlack else { continue }
-                let sText = normalize(s.text)
-                if sText.contains(mText) || mText.contains(sText) { return false }
+            let overlapping = system.filter {
+                m.start < $0.end + echoTimeSlack && m.end > $0.start - echoTimeSlack
+            }
+            let window = overlapping.map { echoNormalize($0.text) }.joined(separator: " ")
+            if containsWords(window, mText) { return false }
+            // Misheard echo ("empresaria" for "empresa de IA"): most mic words appear
+            // in the same order in what the remote side said at that moment.
+            let micWords = mText.split(separator: " ").map(String.init)
+            if micWords.count >= echoMinimumOrderedWords,
+               orderedMatchCount(micWords, window.split(separator: " ").map(String.init)) * 100
+                   >= micWords.count * echoOrderedMatchPercent
+            {
+                return false
+            }
+            for s in overlapping {
+                let sText = echoNormalize(s.text)
                 let micTokens = mText.split(separator: " ").map(String.init)
                 let systemTokens = sText.split(separator: " ").map(String.init)
+                // A short remote interjection ("¿Qué?") inside the user's own sentence
+                // is not evidence that the sentence is echo.
+                if systemTokens.count >= 3, containsWords(mText, sText) { return false }
                 let overlap = tokenOverlap(micTokens, systemTokens)
                 let shorterCount = min(micTokens.count, systemTokens.count)
                 let longerCount = max(micTokens.count, systemTokens.count)
@@ -49,6 +67,45 @@ enum TranscriptFormatter {
             }
             return true
         }
+    }
+
+    /// Whole-word containment, so "sí" is not found inside "así".
+    private static func containsWords(_ text: String, _ words: String) -> Bool {
+        !words.isEmpty && " \(text) ".contains(" \(words) ")
+    }
+
+    /// Whisper writes the same number as a digit on one track and as a word on the
+    /// other ("5" / "cinco"), so echo matching compares numbers as digits.
+    private static let numberWords: [String: String] = [
+        "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+        "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+        "cero": "0", "uno": "1", "dos": "2", "tres": "3", "cuatro": "4", "cinco": "5",
+        "seis": "6", "siete": "7", "ocho": "8", "nueve": "9", "diez": "10",
+    ]
+
+    static let echoMinimumOrderedWords = 4
+    static let echoOrderedMatchPercent = 80
+
+    /// Longest common subsequence length of two word lists.
+    private static func orderedMatchCount(_ left: [String], _ right: [String]) -> Int {
+        guard !left.isEmpty, !right.isEmpty else { return 0 }
+        var previous = [Int](repeating: 0, count: right.count + 1)
+        for word in left {
+            var current = [Int](repeating: 0, count: right.count + 1)
+            for (index, other) in right.enumerated() {
+                current[index + 1] = word == other
+                    ? previous[index] + 1
+                    : max(previous[index + 1], current[index])
+            }
+            previous = current
+        }
+        return previous[right.count]
+    }
+
+    private static func echoNormalize(_ text: String) -> String {
+        normalize(text.folding(options: .diacriticInsensitive, locale: nil)).split(separator: " ")
+            .map { numberWords[String($0)] ?? String($0) }
+            .joined(separator: " ")
     }
 
     private static func tokenOverlap(_ left: [String], _ right: [String]) -> Int {

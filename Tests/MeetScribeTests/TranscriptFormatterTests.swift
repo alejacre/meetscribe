@@ -95,6 +95,39 @@ final class TranscriptFormatterTests: XCTestCase {
         XCTAssertEqual(filtered, mic)
     }
 
+    func testEchoSuppressionHandlesEchoStraddlingTwoSystemSegments() {
+        let system = [seg(57, 60, "Entonces, aquí te presentarán primero con este contexto."),
+                      seg(60.3, 63.1, "Luego tendrás la oportunidad de hacer 5 preguntas.")]
+        let mic = [seg(59, 61, "con este contexto, luego tendrás")]
+        XCTAssertEqual(TranscriptFormatter.suppressEcho(mic: mic, system: system), [])
+    }
+
+    func testEchoSuppressionMatchesNumbersWrittenAsWords() {
+        let system = [seg(236, 239, "más tirando a cinco o cuatro.")]
+        let mic = [seg(237.1, 238.9, "Más tirando a 5 o 4.")]
+        XCTAssertEqual(TranscriptFormatter.suppressEcho(mic: mic, system: system), [])
+    }
+
+    func testEchoSuppressionDropsMisheardEcho() {
+        let system = [seg(452, 456, "Paula me ayuda y te pedirá disponibilidad."),
+                      seg(456.5, 460, "Y ya lo siguiente es que te llegarán dos invites para estas dos entrevistas.")]
+        let mic = [seg(454.2, 456.8, "y te pedirá pues disponibilidad"),
+                   seg(458.7, 460.1, "dos impides para estas dos entrevistas")]
+        XCTAssertEqual(TranscriptFormatter.suppressEcho(mic: mic, system: system), [])
+    }
+
+    func testEchoSuppressionKeepsOwnSentenceDuringShortInterjection() {
+        let system = [seg(489.2, 489.6, "¿Qué?")]
+        let mic = [seg(487.4, 492.3, "vale genial porque sí que para la primera que has descrito lo podría hacer mañana")]
+        XCTAssertEqual(TranscriptFormatter.suppressEcho(mic: mic, system: system), mic)
+    }
+
+    func testEchoSuppressionMatchesWholeWordsOnly() {
+        let system = [seg(10, 12, "así")]
+        let mic = [seg(10.2, 11, "sí")]
+        XCTAssertEqual(TranscriptFormatter.suppressEcho(mic: mic, system: system), mic)
+    }
+
     func testMarkProcessedPatchesHeaderLine() {
         let md = TranscriptFormatter.format(mic: [], system: [],
                                             header: .init(date: "d", app: "a", duration: "x", model: "m"))
