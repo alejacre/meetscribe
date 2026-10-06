@@ -3,6 +3,8 @@ import Foundation
 struct TranscriptProcessingResult: Sendable {
     let markdown: String
     let topicSlug: String?
+    /// Non-fatal problem the processor hit after producing valid output.
+    var warning: String? = nil
 }
 
 protocol TranscriptProcessing: Sendable {
@@ -354,7 +356,8 @@ struct KiroCLITranscriptProcessor: TranscriptProcessing {
         else { return nil }
         return TranscriptProcessingResult(
             markdown: result.markdown,
-            topicSlug: result.topicSlug)
+            topicSlug: result.topicSlug,
+            warning: result.warning)
     }
 }
 

@@ -319,6 +319,45 @@ final class RecordingBackgroundWorkControllerTests: XCTestCase {
         XCTAssertNil(state.lastError)
     }
 
+    func testTranscriptionsRunOneAtATime() async throws {
+        let root = try temporaryDirectory("background-serial")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try populatedSession(root: root)
+        let second = try populatedSession(root: root)
+        let blocker = BlockingTranscription(result: RecordingTranscriptionResult(
+            finalSession: first,
+            processingWarning: nil,
+            processorID: nil))
+        let state = AppState()
+        let notifier = Notifier()
+        notifier.isEnabled = false
+        let controller = RecordingBackgroundWorkController(
+            state: state,
+            notifier: notifier,
+            transcriptionRunner: blocker.runner,
+            publicationRunner: .init { _, _ in [] })
+        let configuration = RecordingTranscriptionConfiguration(
+            mlxWhisperPath: "/unused",
+            whisperModel: "test/model",
+            agentConfiguration: .disabled)
+
+        for session in [first, second] {
+            controller.transcribe(
+                session: session,
+                configuration: configuration,
+                destinationConfiguration: DestinationConfiguration())
+        }
+
+        try await waitUntil { blocker.callCount == 1 }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(blocker.callCount, 1, "a second Whisper run started concurrently")
+        XCTAssertEqual(state.transcribingCount, 2)
+        blocker.release()
+        try await waitUntil { blocker.callCount == 2 }
+        blocker.release()
+        try await waitUntil { state.transcribingCount == 0 }
+    }
+
     private func populatedSession(root: URL) throws -> RecordingSession {
         let session = RecordingSession(
             root: root,

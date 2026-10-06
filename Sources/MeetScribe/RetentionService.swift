@@ -12,17 +12,23 @@ enum RetentionService {
     static func applyAgePolicies(
         recordings: [RecordingRecord],
         configuration: RetentionConfiguration,
+        destinationConfiguration: DestinationConfiguration = DestinationConfiguration(),
         now: Date = Date()
     ) throws {
         for recording in recordings {
-            guard recording.manifest?.lifecycle == .ready else { continue }
+            guard let manifest = recording.manifest,
+                  manifest.lifecycle == .ready
+            else { continue }
             let session = RecordingSession(existingNote: recording.noteURL)
-            let completedAt = recording.manifest?.transcript?.completedAt
+            let completedAt = manifest.transcript?.completedAt
                 ?? recording.modifiedAt
             if expired(
                 completedAt: completedAt,
                 afterDays: configuration.audioRetentionDays,
-                now: now)
+                now: now),
+               !hasPendingAudioExport(
+                manifest: manifest,
+                destinationConfiguration: destinationConfiguration)
             {
                 try removeExisting([
                     session.mixURL,
@@ -38,6 +44,22 @@ enum RetentionService {
                 try removeExisting([session.transcriptJSON])
             }
         }
+    }
+
+    /// An export that includes audio and has not succeeded yet still needs the
+    /// local files; deleting them would make the retry publish without audio.
+    static func hasPendingAudioExport(
+        manifest: RecordingManifest,
+        destinationConfiguration: DestinationConfiguration
+    ) -> Bool {
+        guard manifest.publicationRequestedAt != nil else { return false }
+        return PublicationService.configuredDestinations(destinationConfiguration)
+            .contains { destination in
+                destination.includeAudio
+                    && manifest.destinations.first {
+                        $0.destinationID == destination.id
+                    }?.phase != .succeeded
+            }
     }
 
     private static func expired(

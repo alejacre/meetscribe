@@ -7,6 +7,7 @@ enum KiroCleaner {
     struct Result {
         let markdown: String
         let topicSlug: String?
+        var warning: String? = nil
     }
 
     enum CleanError: Error, LocalizedError, Equatable,
@@ -94,13 +95,17 @@ enum KiroCleaner {
             throw error
         }
 
+        // The transcript is already produced; a leftover temporary session is
+        // a privacy hygiene issue to report, not a reason to discard the result.
+        var cleanupWarning: String?
         do {
             try deleteSessions(
                 binary: bin,
                 workspace: workspace,
                 environment: environment)
         } catch {
-            throw CleanError.sessionCleanupFailed
+            cleanupWarning = CleanError.sessionCleanupFailed.localizedDescription
+            NSLog("MeetScribe: Kiro session cleanup failed: %@", error.localizedDescription)
         }
 
         let output = extractMarkdown(from: raw)
@@ -110,7 +115,7 @@ enum KiroCleaner {
             processed: body)
         {
         case .success(let repaired):
-            return Result(markdown: repaired, topicSlug: slug)
+            return Result(markdown: repaired, topicSlug: slug, warning: cleanupWarning)
         case .failure(let failure):
             throw CleanError.invalidOutput(failure)
         }

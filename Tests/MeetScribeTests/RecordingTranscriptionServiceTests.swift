@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import MeetScribe
 
@@ -465,6 +466,46 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: result.finalSession.transcriptJSON), rawJSON)
     }
 
+    func testRetryProcessingRecoversRunInterruptedBeforeManifestCompleted() throws {
+        let root = try temporaryDirectory("transcript-processing-interrupted")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("valid-agent")
+        try makeValidAgent(at: executable)
+        let session = RecordingSession(
+            root: root,
+            start: Date(timeIntervalSince1970: 1_777_003_200),
+            appName: "zoom")
+        try session.createFolder()
+        let rawMarkdown = TranscriptFormatter.format(
+            mic: [WhisperSegment(start: 0, end: 1, text: "Raw words")],
+            system: [],
+            header: .init(
+                date: "2026-04-24",
+                app: "zoom",
+                duration: "00:00:01",
+                model: "test/model"))
+        try rawMarkdown.write(
+            to: session.noteURL,
+            atomically: true,
+            encoding: .utf8)
+        try RecordingManifestStore.update(at: session.manifestURL) { manifest in
+            manifest.lifecycle = .transcribing
+        }
+
+        let result = try RecordingTranscriptionService.retryProcessing(
+            session: session,
+            configuration: agentConfiguration(),
+            processorFactory: testProcessorFactory(executable: executable))
+
+        let manifest = try RecordingManifestStore.load(
+            from: result.finalSession.manifestURL)
+        XCTAssertEqual(result.processorID, "test-command")
+        XCTAssertEqual(manifest.lifecycle, .ready)
+        XCTAssertEqual(manifest.transcript?.processorID, "test-command")
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
+        XCTAssertEqual(manifest.transcript?.processing?.attempts, 1)
+    }
+
     func testRetryProcessingWritesSafeTranscriptWithoutTopicToExistingNote() throws {
         let root = try temporaryDirectory("transcript-processing-retry-no-topic")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -563,6 +604,62 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
 
         XCTAssertEqual(result.finalSession.basename, "2026-04-24-fee-cycle")
         XCTAssertNil(result.processorID)
+    }
+
+    func testRunFinalizesCrashSafeCaptureBeforeTranscribing() throws {
+        let root = try temporaryDirectory("transcription-finalize-capture")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(root: root, start: Date(), appName: "zoom")
+        try session.createFolder()
+        let format = try XCTUnwrap(
+            AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800))
+        buffer.frameLength = buffer.frameCapacity
+        let writer = CaptureTrackWriter(url: session.systemCaptureURL)
+        try writer.append(buffer, presentationTime: 0, arrivalOffset: 0)
+        writer.close()
+        let sawFinalizedTrack = LockedFlag()
+        let tracks = RecordingTrackTranscriber { session, _ in
+            if CaptureTrackWriter.isReadableAudio(session.systemURL) {
+                sawFinalizedTrack.set()
+            }
+            return TranscriptionTracks(mic: [], system: [])
+        }
+
+        _ = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: RecordingTranscriptionConfiguration(
+                mlxWhisperPath: "/unused",
+                whisperModel: "test/model",
+                agentConfiguration: .disabled),
+            trackTranscriber: tracks)
+
+        XCTAssertTrue(sawFinalizedTrack.value)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.systemCaptureURL.path))
+    }
+
+    func testProcessorCleanupWarningKeepsSuccessfulResult() throws {
+        let root = try temporaryDirectory("transcription-processor-warning")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(
+            root: root,
+            start: Date(timeIntervalSince1970: 1_777_003_200),
+            appName: "zoom")
+        try session.createFolder()
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: agentConfiguration(),
+            trackTranscriber: testTracks(),
+            processorFactory: RecordingTranscriptProcessorFactory { _ in
+                WarningTestTranscriptProcessor()
+            })
+
+        let manifest = try RecordingManifestStore.load(from: result.finalSession.manifestURL)
+        XCTAssertEqual(result.processorID, "warning-test")
+        XCTAssertNil(result.processingWarning)
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
+        XCTAssertEqual(manifest.transcript?.processing?.lastError, "session cleanup failed")
     }
 
     func testRunKeepsGenericNameForEmptyTranscript() throws {
@@ -830,6 +927,30 @@ private struct TopiclessTestTranscriptProcessor: TranscriptProcessing {
                 with: "## Summary\n\nNo speech was detected.\n\n## Transcript"),
             topicSlug: nil)
     }
+}
+
+private struct WarningTestTranscriptProcessor: TranscriptProcessing {
+    let id = "warning-test"
+
+    func process(
+        _ markdown: String,
+        correction: String?
+    ) throws -> TranscriptProcessingResult? {
+        TranscriptProcessingResult(
+            markdown: markdown.replacingOccurrences(
+                of: "## Transcript",
+                with: "## Summary\n\nRaw words.\n\n## Transcript"),
+            topicSlug: "warning-topic",
+            warning: "session cleanup failed")
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func set() { lock.withLock { flag = true } }
+    var value: Bool { lock.withLock { flag } }
 }
 
 private final class RetryDelayRecorder: @unchecked Sendable {

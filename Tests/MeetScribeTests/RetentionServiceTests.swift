@@ -40,6 +40,52 @@ final class RetentionServiceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: session.manifestURL.path))
     }
 
+    func testAgePoliciesKeepAudioWhileAnAudioExportIsPending() throws {
+        let root = try temporaryDirectory("retention-pending-export")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let session = try populatedSession(
+            root: root,
+            completedAt: now.addingTimeInterval(-31 * 24 * 60 * 60))
+        var destinations = DestinationConfiguration()
+        destinations.sftp.enabled = true
+        destinations.sftp.includeAudio = true
+        let destinationID = try XCTUnwrap(
+            PublicationService.configuredDestinations(destinations).first?.id)
+        try RecordingManifestStore.update(at: session.manifestURL) { manifest in
+            manifest.publicationRequestedAt = now
+            manifest.destinations = [DestinationPublication(
+                destinationID: destinationID,
+                configurationFingerprint: "fingerprint",
+                phase: .failed,
+                attempts: 1)]
+        }
+        let configuration = RetentionConfiguration(
+            audioRetentionDays: 30,
+            rawTranscriptRetentionDays: 30)
+
+        try RetentionService.applyAgePolicies(
+            recordings: try RecordingLibrary.recordings(root: root, limit: nil),
+            configuration: configuration,
+            destinationConfiguration: destinations,
+            now: now)
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: session.mixURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: session.micURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.transcriptJSON.path))
+
+        try RecordingManifestStore.update(at: session.manifestURL) { manifest in
+            manifest.destinations[0].phase = .succeeded
+        }
+        try RetentionService.applyAgePolicies(
+            recordings: try RecordingLibrary.recordings(root: root, limit: nil),
+            configuration: configuration,
+            destinationConfiguration: destinations,
+            now: now)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.mixURL.path))
+    }
+
     private func populatedSession(root: URL, completedAt: Date) throws -> RecordingSession {
         let session = RecordingSession(root: root, start: completedAt, appName: "test")
         try session.createFolder()

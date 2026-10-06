@@ -4,6 +4,7 @@ import SwiftUI
 @main
 struct MeetScribeApp: App {
     private static let singleInstanceGuard = SingleInstanceGuard()
+    @NSApplicationDelegateAdaptor(MeetScribeAppDelegate.self) private var appDelegate
 
     @StateObject private var state: AppState
     @StateObject private var coordinator: RecordingCoordinator
@@ -28,8 +29,10 @@ struct MeetScribeApp: App {
         }
         SensitiveFilePermissions.install()
         let s = AppState()
+        let coordinator = RecordingCoordinator(state: s)
+        MeetScribeAppDelegate.coordinator = coordinator
         _state = StateObject(wrappedValue: s)
-        _coordinator = StateObject(wrappedValue: RecordingCoordinator(state: s))
+        _coordinator = StateObject(wrappedValue: coordinator)
         firstRun = !Settings().setupCompleted
         // LSUIElement apps can fall back to the generic icon in windows and
         // dialogs; pin the bundled icon explicitly.
@@ -70,6 +73,11 @@ struct MeetScribeApp: App {
             case .recording:
                 Button("Stop recording (\(TranscriptFormatter.hms(Double(state.elapsedSeconds))))") {
                     Task { await coordinator.stopRecording() }
+                }
+                if state.silenceAutoStopDeadline != nil {
+                    Button("Keep recording (no meeting audio, stopping soon)") {
+                        coordinator.keepRecording()
+                    }
                 }
             case .stopping:
                 Text("Stopping recording…")
@@ -249,4 +257,23 @@ struct MeetScribeApp: App {
         }
     }
 
+}
+
+/// Finalizes an in-progress recording when macOS asks the app to quit (logout,
+/// restart, shutdown, an installer). The menu's Quit item already stops first;
+/// this covers every other termination path.
+@MainActor
+final class MeetScribeAppDelegate: NSObject, NSApplicationDelegate {
+    static weak var coordinator: RecordingCoordinator?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let coordinator = Self.coordinator, coordinator.hasActiveRecording else {
+            return .terminateNow
+        }
+        Task { @MainActor in
+            await coordinator.finishRecordingForTermination()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
 }

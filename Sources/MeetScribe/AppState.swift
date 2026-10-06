@@ -11,6 +11,8 @@ enum AppPhase: Equatable {
 final class AppState: ObservableObject {
     @Published var phase: AppPhase = .idle
     @Published var elapsedSeconds: Int = 0
+    /// Set during the last minute before a silent meeting recording auto-stops.
+    @Published var silenceAutoStopDeadline: Date?
     @Published var transcribingCount: Int = 0
     @Published var publishingCount: Int = 0
     @Published var lastError: String?

@@ -4,24 +4,50 @@ import AVFoundation
 import CoreGraphics
 import IOKit.audio
 
+/// Live capture state polled by the coordinator's one-second timer.
+struct CaptureHealth: Equatable, Sendable {
+    var capturesMicrophone = false
+    /// Last microphone buffer of any loudness; the input delivers continuously.
+    var lastMicrophoneBufferAt: Date?
+    /// Last microphone buffer loud enough to be speech.
+    var lastMicrophoneActivityAt: Date?
+    var lastWriteError: String?
+    var lastWriteErrorAt: Date?
+}
+
+enum CaptureRestartError: Error, LocalizedError {
+    case unsupported
+
+    var errorDescription: String? { "This recorder cannot restart capture." }
+}
+
 protocol AudioRecording: AnyObject, Sendable {
     var sourceWarning: String? { get }
     var lastMeetingAudioActivityAt: Date? { get }
+    var captureHealth: CaptureHealth { get }
     var onStreamDied: ((Error) -> Void)? { get set }
     func start(
         session: RecordingSession,
         targetBundleID: String?,
         audioMode: RecordingAudioMode
     ) async throws
+    /// Starts a new capture stream after the previous one died, appending to
+    /// the same track files.
+    func restart() async throws
     func stop() async throws
 }
 
 extension AudioRecording {
     var lastMeetingAudioActivityAt: Date? { nil }
+    var captureHealth: CaptureHealth { CaptureHealth() }
+    func restart() async throws { throw CaptureRestartError.unsupported }
 }
 
 final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     static let audibleRMSThreshold: Float = 0.005
+    /// Higher than `audibleRMSThreshold` so room noise picked up by the
+    /// microphone does not keep a finished meeting recording alive.
+    static let speechRMSThreshold: Float = 0.02
 
     struct MicrophoneDevice: Equatable, Sendable {
         enum Transport: Equatable, Sendable {
@@ -36,18 +62,26 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
     }
 
     private var stream: SCStream?
-    private var micFile: AVAudioFile?
-    private var systemFile: AVAudioFile?
+    // Writers and timeline are only touched on `queue`.
+    private var micWriter: CaptureTrackWriter?
+    private var systemWriter: CaptureTrackWriter?
+    private var timeline = CaptureTimeline()
     private var session: RecordingSession?
+    private var targetBundleID: String?
+    private var audioMode: RecordingAudioMode = .microphoneAndSystem
     private let queue = DispatchQueue(label: "meetscribe.audio")
     private let stateLock = NSLock()
     private var sourceWarningValue: String?
     private var lastMeetingAudioActivityValue: Date?
+    private var healthValue = CaptureHealth()
     var sourceWarning: String? {
         stateLock.withLock { sourceWarningValue }
     }
     var lastMeetingAudioActivityAt: Date? {
         stateLock.withLock { lastMeetingAudioActivityValue }
+    }
+    var captureHealth: CaptureHealth {
+        stateLock.withLock { healthValue }
     }
     /// Fired when the capture stream dies out from under us (display sleep,
     /// permission revoked); audio written so far stays on disk.
@@ -65,9 +99,33 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
         stateLock.withLock {
             sourceWarningValue = nil
             lastMeetingAudioActivityValue = nil
+            healthValue = CaptureHealth()
         }
         try session.createFolder()
         self.session = session
+        self.targetBundleID = targetBundleID
+        self.audioMode = audioMode
+        queue.sync {
+            micWriter = CaptureTrackWriter(url: session.micCaptureURL)
+            systemWriter = CaptureTrackWriter(url: session.systemCaptureURL)
+            timeline = CaptureTimeline()
+        }
+        do {
+            try await startStream()
+        } catch {
+            queue.sync { closeWriters() }
+            try? session.finalizeCapturedTracks()
+            self.session = nil
+            throw error
+        }
+    }
+
+    func restart() async throws {
+        guard session != nil, stateLock.withLock({ stream == nil }) else { return }
+        try await startStream()
+    }
+
+    private func startStream() async throws {
         let content = try await SCShareableContent.current
         guard let displayIndex = Self.preferredDisplayIndex(
             displayIDs: content.displays.map(\.displayID),
@@ -98,8 +156,9 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
         let capturesMicrophone = Self.configureMicrophoneCapture(
             config,
             requested: audioMode.capturesMicrophone)
-        if audioMode.capturesMicrophone, !capturesMicrophone {
-            stateLock.withLock {
+        stateLock.withLock {
+            healthValue.capturesMicrophone = capturesMicrophone
+            if audioMode.capturesMicrophone, !capturesMicrophone {
                 sourceWarningValue =
                     "Microphone capture was skipped to avoid taking over wireless headphones "
                     + "because no built-in or wired input was available. "
@@ -125,11 +184,15 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
         stateLock.withLock { self.stream = stream }
         do {
             try await stream.startCapture()
-            stateLock.withLock { lastMeetingAudioActivityValue = Date() }
+            stateLock.withLock {
+                let now = Date()
+                lastMeetingAudioActivityValue = lastMeetingAudioActivityValue ?? now
+                // Restart the microphone stall clock for the new stream.
+                healthValue.lastMicrophoneBufferAt = now
+            }
         } catch {
             try? await stream.stopCapture()
             stateLock.withLock { self.stream = nil }
-            self.session = nil
             throw error
         }
     }
@@ -143,12 +206,35 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
         var stopError: Error?
         do { try await active?.stopCapture() }
         catch { stopError = error }
-        queue.sync { micFile = nil; systemFile = nil } // flush/close
+        queue.sync { closeWriters() } // flush/close
         if let session {
+            try await Self.finalizeTracks(session)
             try session.secureFile(session.micURL)
             try session.secureFile(session.systemURL)
         }
         if let stopError { throw stopError }
+    }
+
+    private func closeWriters() {
+        micWriter?.close()
+        systemWriter?.close()
+        micWriter = nil
+        systemWriter = nil
+    }
+
+    /// AAC conversion of a long meeting takes seconds; keep it off the
+    /// cooperative thread pool.
+    private static func finalizeTracks(_ session: RecordingSession) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try session.finalizeCapturedTracks()
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     // MARK: SCStreamDelegate
@@ -165,20 +251,33 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio || type == .microphone,
               sampleBuffer.isValid,
-              let session,
               let pcm = sampleBuffer.asPCMBuffer else { return }
+        let now = Date()
+        let arrivalOffset = timeline.offset()
+        let presentationTime = sampleBuffer.presentationTimeStamp.isNumeric
+            ? sampleBuffer.presentationTimeStamp.seconds
+            : nil
+        let audible = type == .audio && Self.isAudible(pcm)
+        let speaking = type == .microphone
+            && Self.isAudible(pcm, rmsThreshold: Self.speechRMSThreshold)
+        stateLock.withLock {
+            if audible { lastMeetingAudioActivityValue = now }
+            if type == .microphone {
+                healthValue.lastMicrophoneBufferAt = now
+                if speaking { healthValue.lastMicrophoneActivityAt = now }
+            }
+        }
         do {
-            if type == .audio, Self.isAudible(pcm) {
-                stateLock.withLock { lastMeetingAudioActivityValue = Date() }
-            }
-            switch type {
-            case .microphone: try append(pcm, to: &micFile, url: session.micURL)
-            case .audio: try append(pcm, to: &systemFile, url: session.systemURL)
-            default: break
-            }
+            let writer = type == .microphone ? micWriter : systemWriter
+            try writer?.append(
+                pcm,
+                presentationTime: presentationTime,
+                arrivalOffset: arrivalOffset)
         } catch {
             stateLock.withLock {
                 sourceWarningValue = "A capture source failed: \(error.localizedDescription)"
+                healthValue.lastWriteError = error.localizedDescription
+                healthValue.lastWriteErrorAt = now
             }
         }
     }
@@ -208,24 +307,6 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
         }
         guard totalSamples > 0 else { return false }
         return sqrt(squareSum / Double(totalSamples)) >= Double(rmsThreshold)
-    }
-
-    private func append(_ pcm: AVAudioPCMBuffer, to file: inout AVAudioFile?, url: URL) throws {
-        if file == nil { file = try makeFile(url: url, format: pcm.format) }
-        try file?.write(from: pcm)
-    }
-
-    private func makeFile(url: URL, format: AVAudioFormat) throws -> AVAudioFile {
-        let file = try AVAudioFile(forWriting: url, settings: [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: format.sampleRate,
-            AVNumberOfChannelsKey: format.channelCount,
-            AVEncoderBitRateKey: 64_000,
-        ], commonFormat: format.commonFormat, interleaved: format.isInterleaved)
-        try FileManager.default.setAttributes(
-            [.posixPermissions: NSNumber(value: Int16(0o600))],
-            ofItemAtPath: url.path)
-        return file
     }
 
     /// Audio capture must be anchored to a display even though MeetScribe never
@@ -317,7 +398,8 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
         }
     }
 
-    /// Offline mix mic + system into audio.m4a after stop.
+    /// Offline mix mic + system into audio.m4a after stop. Both tracks share
+    /// the capture timeline (see `CaptureTrackWriter`), so they start at zero.
     static func mix(session: RecordingSession) async throws {
         let comp = AVMutableComposition()
         for url in [session.micURL, session.systemURL]

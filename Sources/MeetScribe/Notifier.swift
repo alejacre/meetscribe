@@ -5,8 +5,11 @@ import UserNotifications
 final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     static let recordWithMicrophoneAction = "RECORD_WITH_MICROPHONE"
     static let recordSystemOnlyAction = "RECORD_SYSTEM_ONLY"
+    static let keepRecordingAction = "KEEP_RECORDING"
+    static let stillRecordingCategory = "STILL_RECORDING"
 
     var onRecordAction: ((String?, RecordingAudioMode) -> Void)?
+    var onKeepRecordingAction: (() -> Void)?
     var onRetryAction: ((URL) -> Void)?
     var isEnabled = true
 
@@ -26,6 +29,10 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
             title: RecordingAudioMode.systemOnly.displayName,
             options: [])
         let retry = UNNotificationAction(identifier: "RETRY", title: "Retry transcription", options: [])
+        let keepRecording = UNNotificationAction(
+            identifier: Self.keepRecordingAction,
+            title: "Keep recording",
+            options: [])
         center.setNotificationCategories([
             UNNotificationCategory(
                 identifier: "MEETING_START",
@@ -33,6 +40,10 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
                 intentIdentifiers: []),
             UNNotificationCategory(identifier: "INFO", actions: [], intentIdentifiers: []),
             UNNotificationCategory(identifier: "TRANSCRIBE_FAILED", actions: [retry], intentIdentifiers: []),
+            UNNotificationCategory(
+                identifier: Self.stillRecordingCategory,
+                actions: [keepRecording],
+                intentIdentifiers: []),
         ])
     }
 
@@ -45,7 +56,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
         content.userInfo = userInfo
         // The record prompt is actionable right now  -  break through Focus modes
         // (best effort: full breakthrough needs the time-sensitive entitlement).
-        if category == "MEETING_START" {
+        if category == "MEETING_START" || category == Self.stillRecordingCategory {
             content.interruptionLevel = .timeSensitive
         }
         UNUserNotificationCenter.current().add(
@@ -62,6 +73,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 didReceive response: UNNotificationResponse) async {
         switch response.actionIdentifier {
+        case Self.keepRecordingAction:
+            onKeepRecordingAction?()
         case "RETRY":
             if let note = Self.noteURL(
                 from: response.notification.request.content.userInfo,

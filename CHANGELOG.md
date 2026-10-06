@@ -30,6 +30,16 @@ The project follows semantic versioning once public releases begin.
 
 ### Fixed
 
+- Recordings survive crashes, force quits, and power loss: tracks are captured as PCM CAF and converted to `.m4a` at stop, a system quit (logout, restart, installer) finalizes the active recording first, and launch recovery transcribes interrupted recordings or marks them failed with a reason instead of leaving them stuck in `recording`/`transcribing`
+- The silence auto-stop counts your own microphone speech as meeting activity and sends a "Still recording?" notification with a Keep recording action one minute before stopping
+- A failed `audio.m4a` mix no longer blocks transcription of the separate tracks
+- A capture stream that dies mid-meeting is restarted (up to three attempts) into the same tracks instead of ending the recording
+- Write errors and a microphone that stops delivering audio for 30 seconds are surfaced during the recording (menu warning and one notification) instead of only at stop
+- Microphone and computer tracks share a recording start and timestamp gaps are filled with silence, so the tracks no longer drift apart
+- Kiro output is kept when only the temporary session cleanup fails; the cleanup failure is recorded as a warning
+- Library scans and retention run off the main thread, age-based retention keeps audio while an audio export is pending, and Whisper transcriptions run one at a time off the Swift cooperative thread pool
+- The coverage gate measures the newest build artifacts for both SwiftPM build layouts instead of a possibly stale tree
+
 - Whisper output containing Python-style `NaN`/`Infinity` values no longer fails the whole transcription
 - Transcription and capture failures persist their reason in the manifest and show it in the recordings browser
 - Test suites no longer leave `test.meetscribe.*` preference files in `~/Library/Preferences`

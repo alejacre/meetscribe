@@ -527,6 +527,325 @@ final class RecordingCoordinatorTests: XCTestCase {
         try await waitUntil { state.transcribingCount == 0 }
     }
 
+    func testMixFailureDoesNotBlockTranscription() async throws {
+        let root = try temporaryDirectory("coordinator-mix-failure")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (settings, suite) = try makeSettings(root: root)
+        defer { TestDefaults.purge(suite) }
+        let recorder = FolderCreatingRecorder()
+        let state = AppState()
+        let transcriptionCalls = LockedCounter()
+        let coordinator = RecordingCoordinator(
+            state: state,
+            settings: settings,
+            recorderFactory: { recorder },
+            mixer: { _ in throw TestError.expected },
+            transcriptionRunner: .init { session, _ in
+                transcriptionCalls.increment()
+                return RecordingTranscriptionResult(
+                    finalSession: session,
+                    processingWarning: nil,
+                    processorID: nil)
+            },
+            enableSystemIntegrations: false)
+
+        await coordinator.startRecording()
+        await coordinator.stopRecording()
+        try await waitUntil { transcriptionCalls.value == 1 }
+
+        let session = try XCTUnwrap(recorder.session)
+        let manifest = try RecordingManifestStore.load(from: session.manifestURL)
+        XCTAssertEqual(manifest.lifecycle, .recorded)
+        XCTAssertTrue(state.lastError?.contains("combined audio") == true)
+    }
+
+    func testDiedCaptureStreamIsRestartedWithoutStoppingRecording() async throws {
+        let root = try temporaryDirectory("coordinator-stream-restart")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (settings, suite) = try makeSettings(root: root)
+        defer { TestDefaults.purge(suite) }
+        let recorder = FolderCreatingRecorder()
+        recorder.restartFailures = 1
+        let state = AppState()
+        let coordinator = RecordingCoordinator(
+            state: state,
+            settings: settings,
+            recorderFactory: { recorder },
+            mixer: { _ in },
+            captureRestartDelays: [0, 0, 0],
+            enableSystemIntegrations: false)
+
+        await coordinator.startRecording()
+        recorder.onStreamDied?(TestError.expected)
+        try await waitUntil { recorder.restartCount == 2 }
+        try await Task.sleep(for: .milliseconds(20))
+
+        XCTAssertEqual(state.phase, .recording)
+        XCTAssertEqual(recorder.stopCount, 0)
+        await coordinator.stopRecording()
+    }
+
+    func testCaptureStreamThatCannotRestartIsFinalizedAndTranscribed() async throws {
+        let root = try temporaryDirectory("coordinator-stream-dead")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (settings, suite) = try makeSettings(root: root)
+        defer { TestDefaults.purge(suite) }
+        let recorder = FolderCreatingRecorder()
+        recorder.restartFailures = 10
+        let state = AppState()
+        let transcriptionCalls = LockedCounter()
+        let coordinator = RecordingCoordinator(
+            state: state,
+            settings: settings,
+            recorderFactory: { recorder },
+            mixer: { _ in },
+            transcriptionRunner: .init { session, _ in
+                transcriptionCalls.increment()
+                return RecordingTranscriptionResult(
+                    finalSession: session,
+                    processingWarning: nil,
+                    processorID: nil)
+            },
+            captureRestartDelays: [0, 0],
+            enableSystemIntegrations: false)
+
+        await coordinator.startRecording()
+        recorder.onStreamDied?(TestError.expected)
+        try await waitUntil { transcriptionCalls.value == 1 }
+
+        XCTAssertEqual(recorder.restartCount, 2)
+        XCTAssertEqual(recorder.stopCount, 1)
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertTrue(state.lastError?.contains("could not be restarted") == true)
+    }
+
+    func testOwnVoiceKeepsMeetingRecordingRunning() async throws {
+        let root = try temporaryDirectory("coordinator-own-voice")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (settings, suite) = try makeSettings(root: root)
+        defer { TestDefaults.purge(suite) }
+        let recorder = FolderCreatingRecorder()
+        let state = AppState()
+        let coordinator = RecordingCoordinator(
+            state: state,
+            settings: settings,
+            recorderFactory: { recorder },
+            mixer: { _ in },
+            silenceAutoStopInterval: 300,
+            enableSystemIntegrations: false)
+
+        await coordinator.startRecording(
+            trigger: .meetingPrompt,
+            meeting: DetectedMeeting(bundleID: "com.microsoft.teams2", appName: "teams"))
+        let start = Date()
+        recorder.lastMeetingAudioActivityAt = start
+        recorder.captureHealth.lastMicrophoneActivityAt = start.addingTimeInterval(200)
+        recorder.captureHealth.lastMicrophoneBufferAt = start.addingTimeInterval(320)
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(320))
+
+        XCTAssertEqual(recorder.stopCount, 0)
+        XCTAssertEqual(state.phase, .recording)
+        await coordinator.stopRecording()
+    }
+
+    func testSilenceAutoStopWarnsAMinuteAheadAndKeepRecordingDefersIt() async throws {
+        let root = try temporaryDirectory("coordinator-silence-warning")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (settings, suite) = try makeSettings(root: root)
+        defer { TestDefaults.purge(suite) }
+        let recorder = FolderCreatingRecorder()
+        let state = AppState()
+        let coordinator = RecordingCoordinator(
+            state: state,
+            settings: settings,
+            recorderFactory: { recorder },
+            mixer: { _ in },
+            silenceAutoStopInterval: 300,
+            enableSystemIntegrations: false)
+
+        await coordinator.startRecording(
+            trigger: .meetingPrompt,
+            meeting: DetectedMeeting(bundleID: "com.microsoft.teams2", appName: "teams"))
+        let start = Date()
+        recorder.lastMeetingAudioActivityAt = start
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(230))
+        XCTAssertNil(state.silenceAutoStopDeadline)
+
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(240))
+        XCTAssertEqual(state.silenceAutoStopDeadline, start.addingTimeInterval(300))
+
+        coordinator.keepRecording(at: start.addingTimeInterval(250))
+        XCTAssertNil(state.silenceAutoStopDeadline)
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(320))
+
+        XCTAssertEqual(recorder.stopCount, 0)
+        XCTAssertEqual(state.phase, .recording)
+        await coordinator.stopRecording()
+        XCTAssertNil(state.silenceAutoStopDeadline)
+    }
+
+    func testCaptureProblemsSurfaceWhileRecordingAndClearWhenResolved() async throws {
+        let root = try temporaryDirectory("coordinator-capture-health")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (settings, suite) = try makeSettings(root: root)
+        defer { TestDefaults.purge(suite) }
+        let recorder = FolderCreatingRecorder()
+        let state = AppState()
+        let coordinator = RecordingCoordinator(
+            state: state,
+            settings: settings,
+            recorderFactory: { recorder },
+            mixer: { _ in },
+            enableSystemIntegrations: false)
+
+        await coordinator.startRecording()
+        let start = Date()
+        recorder.captureHealth.capturesMicrophone = true
+        recorder.captureHealth.lastMicrophoneBufferAt = start
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(10))
+        XCTAssertNil(state.lastError)
+
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(31))
+        XCTAssertTrue(state.lastError?.contains("no microphone audio") == true)
+
+        recorder.captureHealth.lastMicrophoneBufferAt = start.addingTimeInterval(32)
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(33))
+        XCTAssertNil(state.lastError)
+
+        recorder.captureHealth.lastWriteError = "disk full"
+        recorder.captureHealth.lastWriteErrorAt = start.addingTimeInterval(34)
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(35))
+        XCTAssertTrue(state.lastError?.contains("disk full") == true)
+        await coordinator.stopRecording()
+    }
+
+    func testCaptureProblemDetection() {
+        let start = Date()
+        var health = CaptureHealth()
+        XCTAssertNil(RecordingCoordinator.captureProblem(
+            health: health, recordingStart: start, now: start.addingTimeInterval(600)))
+
+        health.capturesMicrophone = true
+        XCTAssertNil(RecordingCoordinator.captureProblem(
+            health: health, recordingStart: start, now: start.addingTimeInterval(29)))
+        XCTAssertEqual(
+            RecordingCoordinator.captureProblem(
+                health: health, recordingStart: start, now: start.addingTimeInterval(30))?.kind,
+            .microphoneStalled)
+
+        health.lastMicrophoneBufferAt = start.addingTimeInterval(100)
+        health.lastWriteError = "boom"
+        health.lastWriteErrorAt = start.addingTimeInterval(50)
+        XCTAssertNil(RecordingCoordinator.captureProblem(
+            health: health, recordingStart: start, now: start.addingTimeInterval(110)))
+        XCTAssertEqual(
+            RecordingCoordinator.captureProblem(
+                health: health, recordingStart: start, now: start.addingTimeInterval(60))?.kind,
+            .writeFailed)
+    }
+
+    func testTerminationFinalizesActiveRecording() async throws {
+        let root = try temporaryDirectory("coordinator-termination")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (settings, suite) = try makeSettings(root: root)
+        defer { TestDefaults.purge(suite) }
+        let recorder = FolderCreatingRecorder()
+        let state = AppState()
+        let coordinator = RecordingCoordinator(
+            state: state,
+            settings: settings,
+            recorderFactory: { recorder },
+            mixer: { _ in },
+            transcriptionRunner: .init { session, _ in
+                RecordingTranscriptionResult(
+                    finalSession: session,
+                    processingWarning: nil,
+                    processorID: nil)
+            },
+            enableSystemIntegrations: false)
+        XCTAssertFalse(coordinator.hasActiveRecording)
+
+        await coordinator.startRecording()
+        XCTAssertTrue(coordinator.hasActiveRecording)
+        await coordinator.finishRecordingForTermination()
+
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertEqual(recorder.stopCount, 1)
+        let session = try XCTUnwrap(recorder.session)
+        XCTAssertEqual(
+            try RecordingManifestStore.load(from: session.manifestURL).lifecycle,
+            .recorded)
+    }
+
+    func testLaunchRecoveryQueuesInterruptedRecordingAndRefreshesLibrary() async throws {
+        let root = try temporaryDirectory("coordinator-recovery")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (settings, suite) = try makeSettings(root: root)
+        defer { TestDefaults.purge(suite) }
+        let interrupted = RecordingSession(root: root, start: Date(), appName: "zoom")
+        try interrupted.createFolder()
+        try Data("unreadable".utf8).write(to: interrupted.micURL)
+        let state = AppState()
+        let transcriptionCalls = LockedCounter()
+        let coordinator = RecordingCoordinator(
+            state: state,
+            settings: settings,
+            transcriptionRunner: .init { session, _ in
+                transcriptionCalls.increment()
+                return RecordingTranscriptionResult(
+                    finalSession: session,
+                    processingWarning: nil,
+                    processorID: nil)
+            },
+            enableSystemIntegrations: false)
+
+        await coordinator.recoverInterruptedRecordings()
+        try await waitUntil { state.recentRecordings.count == 1 }
+
+        XCTAssertEqual(transcriptionCalls.value, 0)
+        XCTAssertEqual(state.recentRecordings.first?.manifest?.lifecycle, .failed)
+        XCTAssertTrue(state.lastError?.contains("could not be recovered") == true)
+    }
+
+    func testRetryAndTrashAreRefusedForTheRecordingInProgress() async throws {
+        let root = try temporaryDirectory("coordinator-active-retry")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (settings, suite) = try makeSettings(root: root)
+        defer { TestDefaults.purge(suite) }
+        let recorder = FolderCreatingRecorder()
+        let state = AppState()
+        let transcriptionCalls = LockedCounter()
+        let coordinator = RecordingCoordinator(
+            state: state,
+            settings: settings,
+            recorderFactory: { recorder },
+            mixer: { _ in },
+            transcriptionRunner: .init { session, _ in
+                transcriptionCalls.increment()
+                return RecordingTranscriptionResult(
+                    finalSession: session,
+                    processingWarning: nil,
+                    processorID: nil)
+            },
+            enableSystemIntegrations: false)
+
+        await coordinator.startRecording()
+        let session = try XCTUnwrap(recorder.session)
+        coordinator.retryTranscription(note: session.noteURL)
+        coordinator.moveToTrash(RecordingRecord(
+            noteURL: session.noteURL,
+            assetDir: session.assetDir,
+            modifiedAt: Date(),
+            manifest: nil))
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertEqual(transcriptionCalls.value, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: session.assetDir.path))
+        XCTAssertTrue(state.lastError?.contains("still being recorded") == true)
+        await coordinator.stopRecording()
+        try await waitUntil { transcriptionCalls.value == 1 }
+    }
+
     private enum TestError: Error { case expected }
 
     private final class SuspendedRecorder: AudioRecording, @unchecked Sendable {
@@ -575,7 +894,10 @@ final class RecordingCoordinatorTests: XCTestCase {
     private final class FolderCreatingRecorder: AudioRecording, @unchecked Sendable {
         var sourceWarning: String?
         var lastMeetingAudioActivityAt: Date?
+        var captureHealth = CaptureHealth()
         var onStreamDied: ((Error) -> Void)?
+        var restartFailures = 0
+        private(set) var restartCount = 0
         private(set) var session: RecordingSession?
         private(set) var stopCount = 0
         private(set) var targetBundleID: String?
@@ -594,6 +916,11 @@ final class RecordingCoordinatorTests: XCTestCase {
 
         func stop() async throws {
             stopCount += 1
+        }
+
+        func restart() async throws {
+            restartCount += 1
+            if restartCount <= restartFailures { throw TestError.expected }
         }
     }
 

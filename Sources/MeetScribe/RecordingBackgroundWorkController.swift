@@ -11,6 +11,16 @@ final class RecordingBackgroundWorkController {
     private var activePublications: Set<String> = []
     private var lastTranscriptionFailure: (key: String, message: String)?
     private var lastPublicationFailure: (key: String, message: String)?
+    /// Whisper and the transcript agent saturate the GPU and memory, so jobs
+    /// run one at a time. The runners block (subprocesses, capacity backoff),
+    /// so they run on GCD threads instead of the Swift cooperative pool.
+    private let transcriptionQueue = DispatchQueue(
+        label: "meetscribe.transcription",
+        qos: .utility)
+    private let publicationQueue = DispatchQueue(
+        label: "meetscribe.publication",
+        qos: .utility,
+        attributes: .concurrent)
 
     var onRecordingsChanged: (() -> Void)?
 
@@ -37,19 +47,20 @@ final class RecordingBackgroundWorkController {
         guard activeTranscriptions.insert(key).inserted else { return }
         state.transcribingCount = activeTranscriptions.count
         let runner = processingRunner
-        Task.detached(priority: .utility) { [weak self] in
+        transcriptionQueue.async { [weak self] in
             do {
                 let result = try runner.run(session, configuration)
-                await MainActor.run { [weak self] in
+                Task { @MainActor [weak self] in
                     self?.finishProcessing(
                         result: result,
                         key: key,
                         destinationConfiguration: destinationConfiguration)
                 }
             } catch {
-                await MainActor.run { [weak self] in
+                let description = error.localizedDescription
+                Task { @MainActor [weak self] in
                     self?.finishProcessingFailure(
-                        error.localizedDescription,
+                        description,
                         session: session,
                         key: key)
                 }
@@ -66,10 +77,10 @@ final class RecordingBackgroundWorkController {
         guard activeTranscriptions.insert(key).inserted else { return }
         state.transcribingCount = activeTranscriptions.count
         let runner = transcriptionRunner
-        Task.detached(priority: .utility) { [weak self] in
+        transcriptionQueue.async { [weak self] in
             do {
                 let result = try runner.run(session, configuration)
-                await MainActor.run { [weak self] in
+                Task { @MainActor [weak self] in
                     self?.finishTranscription(
                         result: result,
                         key: key,
@@ -79,7 +90,7 @@ final class RecordingBackgroundWorkController {
                 let description = Self.failureDescription(
                     error,
                     session: session)
-                await MainActor.run { [weak self] in
+                Task { @MainActor [weak self] in
                     self?.finishTranscriptionFailure(
                         description,
                         session: session,
@@ -98,9 +109,9 @@ final class RecordingBackgroundWorkController {
         guard activePublications.insert(key).inserted else { return }
         state.publishingCount = activePublications.count
         let runner = publicationRunner
-        Task.detached(priority: .utility) { [weak self] in
+        publicationQueue.async { [weak self] in
             let results = runner.run(session, configuration)
-            await MainActor.run { [weak self] in
+            Task { @MainActor [weak self] in
                 self?.finishPublication(
                     results: results,
                     session: session,

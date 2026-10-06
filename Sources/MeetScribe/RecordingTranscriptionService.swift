@@ -128,6 +128,15 @@ enum RecordingTranscriptionService {
             manifest.failure = nil
         }
 
+        // Convert crash-safe capture files left by an interrupted stop. A
+        // track that cannot be converted keeps its capture file for a later
+        // retry; transcription continues when the other track is usable.
+        do {
+            try session.finalizeCapturedTracks()
+        } catch {
+            guard session.hasReadableAudio else { throw error }
+        }
+
         let tracks = try trackTranscriber.transcribe(session, configuration)
         let rawMic = tracks.mic
         let system = tracks.system
@@ -240,7 +249,19 @@ enum RecordingTranscriptionService {
         guard let processor = processorFactory.make(configuration.agentConfiguration)
         else { throw ProcessingError.agentDisabled }
         let manifest = try RecordingManifestStore.load(from: session.manifestURL)
-        guard let transcript = manifest.transcript else {
+        let fm = FileManager.default
+        // A run interrupted after Whisper wrote the note (quit, crash, reboot)
+        // leaves the manifest in `transcribing` without transcript metadata.
+        // The atomically written note is complete, so rebuild the metadata.
+        guard let transcript = manifest.transcript
+            ?? (fm.fileExists(atPath: session.noteURL.path)
+                ? TranscriptRunMetadata(
+                    completedAt: (try? fm.attributesOfItem(
+                        atPath: session.noteURL.path)[.modificationDate] as? Date)
+                        ?? Date(),
+                    model: configuration.whisperModel)
+                : nil)
+        else {
             throw ProcessingError.missingTranscriptMetadata
         }
         guard transcript.processorID == nil else {
@@ -285,8 +306,10 @@ enum RecordingTranscriptionService {
         let finalSession = RecordingSession(existingNote: finalNote, start: session.start)
         try RecordingManifestStore.update(at: finalSession.manifestURL) { updated in
             updated.lifecycle = .ready
-            updated.transcript?.processorID = finalProcessorID
-            updated.transcript?.processing = processingMetadata
+            var run = updated.transcript ?? transcript
+            run.processorID = finalProcessorID
+            run.processing = processingMetadata
+            updated.transcript = run
         }
         return RecordingTranscriptionResult(
             finalSession: finalSession,
@@ -441,7 +464,7 @@ enum RecordingTranscriptionService {
                 phase: .succeeded,
                 attempts: attempts,
                 lastAttemptedAt: attemptedAt,
-                lastError: nil),
+                lastError: result.warning),
             warning: nil)
     }
 

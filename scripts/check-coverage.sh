@@ -5,8 +5,15 @@ cd "$(dirname "$0")/.."
 MINIMUM="${MINIMUM_COVERAGE:-75}"
 scripts/run-tests.sh --coverage
 
-TEST_BINARY="$(find .build -path '*debug/MeetScribePackageTests.xctest/Contents/MacOS/MeetScribePackageTests' -type f | head -1)"
-PROFILE="$(find .build -name default.profdata -type f | head -1)"
+# Newest match only: older toolchains build into .build/<triple>/debug, newer
+# ones into .build/out/Products/Debug, and a stale tree must not be measured.
+newest() {
+    find .build "$@" -type f -exec stat -f '%m %N' {} + 2>/dev/null \
+        | sort -rn | head -1 | cut -d' ' -f2-
+}
+TEST_BINARY="$(newest \( -path '*debug/MeetScribePackageTests.xctest/Contents/MacOS/MeetScribePackageTests' \
+    -o -path '*Debug/MeetScribeTests.xctest/Contents/MacOS/MeetScribeTests' \))"
+PROFILE="$(newest -name default.profdata)"
 if [ -z "$TEST_BINARY" ] || [ -z "$PROFILE" ]; then
     echo "Could not locate Swift coverage artifacts" >&2
     exit 1

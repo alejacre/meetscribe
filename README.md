@@ -73,8 +73,13 @@ flowchart LR
   the `Option+Shift+R` global shortcut.
 - Manual and shortcut capture targets the single detected meeting application
   when unambiguous; otherwise it records all system audio.
-- Meeting-linked recordings stop after five minutes without remote audio, even
-  if the meeting application keeps the call open.
+- Meeting-linked recordings stop after five minutes without meeting audio (your
+  microphone counts), even if the meeting application keeps the call open. A
+  "Still recording?" notification with a Keep recording action arrives a minute
+  before the stop.
+- Crash-safe capture: tracks are written as PCM `.caf` while recording and
+  converted to `.m4a` at stop, so a crash, force quit, or power loss keeps the
+  audio. Interrupted recordings are recovered and transcribed at next launch.
 - Selectable computer-only or computer-plus-microphone capture through ScreenCaptureKit.
 - Locked and verified MLX Whisper model revisions for Apple Silicon.
 - Kiro CLI adapter with stdin transcript delivery, a temporary tool-free agent,
@@ -172,8 +177,8 @@ Recordings/
     |-- manifest.json
     |-- transcript.json
     |-- audio.m4a
-    |-- mic.m4a
-    `-- system.m4a
+    |-- mic.m4a      (mic.caf while recording)
+    `-- system.m4a   (system.caf while recording)
 ```
 
 ```markdown

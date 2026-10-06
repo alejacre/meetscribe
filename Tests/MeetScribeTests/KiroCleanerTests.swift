@@ -262,7 +262,7 @@ final class KiroCleanerTests: XCTestCase {
             from: SubprocessError.timeout(300)))
     }
 
-    func testCleanFailsWhenTemporarySessionCannotBeDeleted() throws {
+    func testCleanKeepsValidResultWhenTemporarySessionCannotBeDeleted() throws {
         let root = try temporaryDirectory("kiro-cleanup-failure")
         defer { try? FileManager.default.removeItem(at: root) }
         let executable = root.appendingPathComponent("fake-kiro")
@@ -284,13 +284,13 @@ final class KiroCleanerTests: XCTestCase {
             """
         try makeExecutable(script, at: executable)
 
-        XCTAssertThrowsError(
-            try KiroCleaner.clean(originalTranscript(), binary: executable.path)
-        ) { error in
-            XCTAssertEqual(
-                error as? KiroCleaner.CleanError,
-                .sessionCleanupFailed)
-        }
+        let result = try XCTUnwrap(
+            KiroCleaner.clean(originalTranscript(), binary: executable.path))
+
+        XCTAssertFalse(result.markdown.isEmpty)
+        XCTAssertEqual(
+            result.warning,
+            KiroCleaner.CleanError.sessionCleanupFailed.localizedDescription)
     }
 
     private func originalTranscript() -> String {

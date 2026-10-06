@@ -54,7 +54,7 @@ struct TriggerSettingsPane: View {
                     "Automatic recording is opt-in per application. Recordings linked "
                         + "to one detected meeting stop after "
                         + "\(RecordingCoordinator.meetingSilenceAutoStopMinutes) minutes "
-                        + "without remote audio. "
+                        + "without meeting audio (yours or other participants'). "
                         + "The menu bar indicator remains visible.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
