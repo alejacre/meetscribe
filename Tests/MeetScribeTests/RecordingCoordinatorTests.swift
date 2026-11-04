@@ -125,9 +125,13 @@ final class RecordingCoordinatorTests: XCTestCase {
         try RecordingManifestStore.write(manifest, to: session.manifestURL)
         let runs = LockedCounter()
         let ran = expectation(description: "processing retried")
+        let notifier = Notifier()
+        notifier.isEnabled = false
+        let state = AppState()
         let coordinator = RecordingCoordinator(
-            state: AppState(),
+            state: state,
             settings: settings,
+            notifier: notifier,
             processingRunner: .init { session, _ in
                 runs.increment()
                 ran.fulfill()
@@ -141,6 +145,7 @@ final class RecordingCoordinatorTests: XCTestCase {
         await coordinator.retryFailedTranscriptProcessing()
         await fulfillment(of: [ran], timeout: 5)
 
+        try await waitUntil { state.transcribingCount == 0 }
         XCTAssertEqual(runs.value, 1)
     }
 
@@ -168,9 +173,13 @@ final class RecordingCoordinatorTests: XCTestCase {
                 lastError: "exit 1: boom"))
         try RecordingManifestStore.write(manifest, to: session.manifestURL)
         let runs = LockedCounter()
+        let notifier = Notifier()
+        notifier.isEnabled = false
+        let state = AppState()
         let coordinator = RecordingCoordinator(
-            state: AppState(),
+            state: state,
             settings: settings,
+            notifier: notifier,
             processingRunner: .init { _, _ in
                 runs.increment()
                 throw TestError.expected
@@ -182,6 +191,7 @@ final class RecordingCoordinatorTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(100))
         }
 
+        try await waitUntil { state.transcribingCount == 0 }
         XCTAssertEqual(runs.value, RecordingCoordinator.maxAutomaticRetriesPerLaunch)
     }
 
