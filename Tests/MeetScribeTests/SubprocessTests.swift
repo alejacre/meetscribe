@@ -83,3 +83,27 @@ final class SubprocessTests: XCTestCase {
         XCTAssertNil(Subprocess.destinationEnvironment["AWS_SECRET_ACCESS_KEY"])
     }
 }
+
+final class SubprocessErrorDescriptionTests: XCTestCase {
+    func testKeepsTheFailureAfterLongStartupLogs() {
+        let banner = (1...20)
+            .map { "[INFO] kas.server.starting step \($0) with a fairly long startup line" }
+            .joined(separator: "\n")
+        let stderr = banner + "\n[ERROR] Authentication expired: run kiro-cli login\n"
+
+        let description = SubprocessError.nonZeroExit(1, stderr: stderr).errorDescription ?? ""
+
+        XCTAssertTrue(description.hasPrefix("exit 1: "))
+        XCTAssertTrue(description.contains("Authentication expired: run kiro-cli login"))
+        XCTAssertFalse(description.contains("[INFO]"))
+        XCTAssertLessThanOrEqual(description.count, 520)
+    }
+
+    func testFallsBackToTheTailWhenEveryLineIsInformational() {
+        let stderr = "[INFO] first\n[INFO] last line before exit"
+
+        let description = SubprocessError.nonZeroExit(2, stderr: stderr).errorDescription ?? ""
+
+        XCTAssertTrue(description.contains("last line before exit"))
+    }
+}

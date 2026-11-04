@@ -26,6 +26,11 @@ final class RecordingCoordinator: ObservableObject {
     private var detectedMeetings: [String: DetectedMeeting] = [:]
     private var settings: Settings
     private var elapsedTimer: Timer?
+    private var processingRetryTimer: Timer?
+    /// Automatic agent retries started per recording since launch. Counted
+    /// here, not in the manifest, so retries that throw before writing the
+    /// manifest are bounded too.
+    private var automaticRetryCounts: [String: Int] = [:]
     private var sleepActivity: NSObjectProtocol?
     private var hotKey: HotKey?
     private var stopRequestedDuringStart = false
@@ -42,6 +47,9 @@ final class RecordingCoordinator: ObservableObject {
     private var refreshGeneration = 0
 
     static let hotKeySettingChanged = Notification.Name("meetscribe.hotKeySettingChanged")
+    /// How often failed transcript agent runs are retried without the user asking.
+    static let automaticProcessingRetryInterval: TimeInterval = 60 * 60
+    static let maxAutomaticRetriesPerLaunch = 5
 
     init(
         state: AppState,
@@ -171,7 +179,16 @@ final class RecordingCoordinator: ObservableObject {
             Task { @MainActor [weak self] in
                 await self?.recoverInterruptedRecordings()
                 await self?.resumePendingPublications()
+                await self?.retryFailedTranscriptProcessing()
             }
+            let retryTimer = Timer(
+                timeInterval: Self.automaticProcessingRetryInterval,
+                repeats: true
+            ) { [weak self] _ in
+                Task { @MainActor in await self?.retryFailedTranscriptProcessing() }
+            }
+            RunLoop.main.add(retryTimer, forMode: .common)
+            processingRetryTimer = retryTimer
         }
     }
 
@@ -548,6 +565,37 @@ final class RecordingCoordinator: ObservableObject {
             publishInBackground(
                 session: RecordingSession(existingNote: note),
                 configuration: configuration)
+        }
+    }
+
+    /// Retries transcript agent runs that failed (an expired login, a
+    /// temporary outage) at launch and every hour, up to the library's
+    /// attempt cap, so a failure does not wait for a manual retry.
+    func retryFailedTranscriptProcessing() async {
+        guard settings.agentConfiguration.provider != .disabled else { return }
+        let root = settings.outputFolder
+        let busyBefore = backgroundWork.activeAssetPaths
+        let records: [RecordingRecord]
+        do {
+            records = try await onLibraryQueue {
+                try RecordingLibrary.recordings(root: root, limit: nil)
+            }
+        } catch {
+            state.lastError = "Could not recover recordings: \(error.localizedDescription)"
+            return
+        }
+        // A job that finished during the scan was seen with its old manifest,
+        // so recordings busy before or after the scan are both skipped.
+        var busy = busyBefore.union(backgroundWork.activeAssetPaths)
+        if let active = session?.assetDir.standardizedFileURL.path { busy.insert(active) }
+        for note in RecordingLibrary.automaticProcessingRetries(records, excluding: busy) {
+            let key = RecordingSession(existingNote: note).assetDir.standardizedFileURL.path
+            let count = automaticRetryCounts[key, default: 0]
+            guard count < Self.maxAutomaticRetriesPerLaunch,
+                  FileManager.default.fileExists(atPath: note.path)
+            else { continue }
+            automaticRetryCounts[key] = count + 1
+            retryTranscriptProcessing(note: note)
         }
     }
 

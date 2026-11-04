@@ -30,6 +30,9 @@ The project follows semantic versioning once public releases begin.
 
 ### Fixed
 
+- Failed transcript agent runs retry automatically at launch and hourly, up to
+  five times per launch, and the stored error keeps the failing line instead of the
+  agent's startup log
 - Recordings survive crashes, force quits, and power loss: tracks are captured as PCM CAF and converted to `.m4a` at stop, a system quit (logout, restart, installer) finalizes the active recording first, and launch recovery transcribes interrupted recordings or marks them failed with a reason instead of leaving them stuck in `recording`/`transcribing`
 - The silence auto-stop counts your own microphone speech as meeting activity and sends a "Still recording?" notification with a Keep recording action one minute before stopping
 - A failed `audio.m4a` mix no longer blocks transcription of the separate tracks

@@ -120,6 +120,10 @@ final class RecordingBackgroundWorkController {
         }
     }
 
+    var activeAssetPaths: Set<String> {
+        activeTranscriptions.union(activePublications)
+    }
+
     func isWorking(on assetDirectory: URL) -> Bool {
         let key = assetDirectory.standardizedFileURL.path
         return activeTranscriptions.contains(key)

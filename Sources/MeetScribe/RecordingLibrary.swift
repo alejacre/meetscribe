@@ -33,6 +33,31 @@ struct RecordingRecord: Identifiable, Equatable, Sendable {
 }
 
 enum RecordingLibrary {
+    /// Upper bound on recorded agent attempts (each capacity backoff counts
+    /// as one) beyond which a recording is never retried automatically, so one
+    /// the agent can never process does not retry forever across launches.
+    static let maxAutomaticProcessingAttempts = 25
+
+    /// Notes whose transcript agent run failed and that should be retried
+    /// without the user asking: the transcript is ready, no agent result was
+    /// accepted, the attempt bound is not reached, and nothing else is
+    /// working on the recording.
+    static func automaticProcessingRetries(
+        _ records: [RecordingRecord],
+        excluding busy: Set<String> = []
+    ) -> [URL] {
+        records.compactMap { record in
+            guard record.needsTranscriptProcessing,
+                  record.manifest?.lifecycle == .ready,
+                  !busy.contains(record.assetDir.standardizedFileURL.path),
+                  let processing = record.manifest?.transcript?.processing,
+                  processing.phase == .failed,
+                  processing.attempts < maxAutomaticProcessingAttempts
+            else { return nil }
+            return record.noteURL
+        }
+    }
+
     static func recordings(root: URL, limit: Int? = 5) throws -> [RecordingRecord] {
         try RecordingFinalizer.recoverPendingMoves(root: root)
         let fm = FileManager.default

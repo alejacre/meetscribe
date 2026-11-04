@@ -7,10 +7,24 @@ enum SubprocessError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .nonZeroExit(let code, let stderr):
-            return "exit \(code): \(stderr.prefix(200))"
+            return "exit \(code): \(Self.failureDetail(stderr))"
         case .timeout(let t):
             return "timed out after \(Int(t))s"
         }
+    }
+
+    /// CLI agents print long startup logs before the line that explains the
+    /// failure, so keep the end of stderr and drop informational lines.
+    static func failureDetail(_ stderr: String, limit: Int = 500) -> String {
+        let lines = stderr
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let significant = lines.filter {
+            !$0.hasPrefix("[INFO]") && !$0.hasPrefix("[DEBUG]")
+        }
+        let text = (significant.isEmpty ? lines : significant).joined(separator: "\n")
+        return String(text.suffix(limit))
     }
 }
 

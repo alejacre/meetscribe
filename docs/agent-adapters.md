@@ -52,6 +52,13 @@ excessively expanded output is still rejected; after one failed corrective
 retry, MeetScribe keeps the raw local transcript and reports the failure. A
 missing topic alone does not trigger another Kiro request.
 
+A failed agent run is retried automatically at launch and then every hour, up
+to five times per recording each launch and never once its manifest records 25
+attempts (each capacity backoff counts as one), so an expired login or a short outage
+does not leave the note unprocessed until someone retries it by hand. The
+stored error keeps the end of the agent's stderr without informational log
+lines, so the line that explains the failure survives long startup output.
+
 ## Kiro CLI Adapter
 
 The Kiro adapter invokes the local CLI in non-interactive mode with:

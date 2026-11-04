@@ -100,6 +100,91 @@ final class RecordingCoordinatorTests: XCTestCase {
         XCTAssertEqual(recorder.audioMode, .systemOnly)
     }
 
+    func testAutomaticRetryReprocessesFailedAgentRun() async throws {
+        let root = try temporaryDirectory("coordinator-auto-retry")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (baseSettings, suite) = try makeSettings(root: root)
+        defer { TestDefaults.purge(suite) }
+        var settings = baseSettings
+        settings.agentConfiguration = .kiroCLI
+        let session = RecordingSession(root: root, start: Date(), appName: "zoom")
+        try session.createFolder()
+        try Data("note".utf8).write(to: session.noteURL)
+        var manifest = RecordingManifest.initial(
+            id: session.id, startedAt: Date(), appName: "zoom", bundleID: nil, trigger: .manual)
+        manifest.lifecycle = .ready
+        manifest.transcript = TranscriptRunMetadata(
+            completedAt: Date(),
+            model: "test/model",
+            processing: TranscriptProcessingMetadata(
+                processorID: "kiro-cli",
+                phase: .failed,
+                attempts: 1,
+                lastAttemptedAt: Date(),
+                lastError: "exit 1: boom"))
+        try RecordingManifestStore.write(manifest, to: session.manifestURL)
+        let runs = LockedCounter()
+        let ran = expectation(description: "processing retried")
+        let coordinator = RecordingCoordinator(
+            state: AppState(),
+            settings: settings,
+            processingRunner: .init { session, _ in
+                runs.increment()
+                ran.fulfill()
+                return RecordingTranscriptionResult(
+                    finalSession: session,
+                    processingWarning: nil,
+                    processorID: "kiro-cli")
+            },
+            enableSystemIntegrations: false)
+
+        await coordinator.retryFailedTranscriptProcessing()
+        await fulfillment(of: [ran], timeout: 5)
+
+        XCTAssertEqual(runs.value, 1)
+    }
+
+    func testAutomaticRetryStopsAfterThePerLaunchLimitEvenWhenRetriesThrow() async throws {
+        let root = try temporaryDirectory("coordinator-auto-retry-limit")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (baseSettings, suite) = try makeSettings(root: root)
+        defer { TestDefaults.purge(suite) }
+        var settings = baseSettings
+        settings.agentConfiguration = .kiroCLI
+        let session = RecordingSession(root: root, start: Date(), appName: "zoom")
+        try session.createFolder()
+        try Data("note".utf8).write(to: session.noteURL)
+        var manifest = RecordingManifest.initial(
+            id: session.id, startedAt: Date(), appName: "zoom", bundleID: nil, trigger: .manual)
+        manifest.lifecycle = .ready
+        manifest.transcript = TranscriptRunMetadata(
+            completedAt: Date(),
+            model: "test/model",
+            processing: TranscriptProcessingMetadata(
+                processorID: "kiro-cli",
+                phase: .failed,
+                attempts: 1,
+                lastAttemptedAt: Date(),
+                lastError: "exit 1: boom"))
+        try RecordingManifestStore.write(manifest, to: session.manifestURL)
+        let runs = LockedCounter()
+        let coordinator = RecordingCoordinator(
+            state: AppState(),
+            settings: settings,
+            processingRunner: .init { _, _ in
+                runs.increment()
+                throw TestError.expected
+            },
+            enableSystemIntegrations: false)
+
+        for _ in 0..<(RecordingCoordinator.maxAutomaticRetriesPerLaunch + 2) {
+            await coordinator.retryFailedTranscriptProcessing()
+            try await Task.sleep(for: .milliseconds(100))
+        }
+
+        XCTAssertEqual(runs.value, RecordingCoordinator.maxAutomaticRetriesPerLaunch)
+    }
+
     func testRecordingSurfacesStartupSourceWarningImmediately() async throws {
         let root = try temporaryDirectory("coordinator-source-warning")
         defer { try? FileManager.default.removeItem(at: root) }
