@@ -94,6 +94,44 @@ final class TranscriptProcessorTests: XCTestCase {
             .failure(.turnMarkersChanged))
     }
 
+    func testEditedFrontmatterAndMetadataAreRestored() throws {
+        let original = originalTranscript()
+        let processed = TranscriptProcessorSupport.extractTopic(processedTranscript()).1
+        let edited = processed
+            .replacingOccurrences(of: "tags: [meeting", with: "tags: [hiring, meeting")
+            .replacingOccurrences(of: "cleaned=false", with: "cleaned=true")
+        XCTAssertNotEqual(edited, processed)
+        XCTAssertNotNil(TranscriptProcessorSupport.validationFailure(
+            original: original, processed: edited))
+
+        let repaired = try TranscriptProcessorSupport.safeProcessedTranscript(
+            original: original, processed: edited).get()
+
+        XCTAssertNil(TranscriptProcessorSupport.validationFailure(
+            original: original, processed: repaired))
+        XCTAssertFalse(repaired.contains("hiring"))
+        XCTAssertEqual(repaired.components(separatedBy: "<!-- meetscribe:").count, 2)
+        XCTAssertTrue(repaired.contains("## Summary"))
+
+        XCTAssertEqual(
+            TranscriptProcessorSupport.safeProcessedTranscript(
+                original: original,
+                processed: edited.replacingOccurrences(
+                    of: "## Summary", with: "## Decisions\n- Ship.\n\n## Summary")),
+            .failure(.frontmatterChanged))
+
+        // Text after the comment is the agent's, and a missing comment means
+        // the output was cut off.
+        let chatty = try TranscriptProcessorSupport.safeProcessedTranscript(
+            original: original, processed: edited + "\nI fixed the punctuation.\n").get()
+        XCTAssertEqual(chatty, repaired)
+        let cut = try XCTUnwrap(edited.range(of: "<!-- meetscribe:"))
+        XCTAssertEqual(
+            TranscriptProcessorSupport.safeProcessedTranscript(
+                original: original, processed: String(edited[..<cut.lowerBound])),
+            .failure(.frontmatterChanged))
+    }
+
     func testDecisionsAndActionItemsBeforeTranscriptAreAccepted() {
         let processed = TranscriptProcessorSupport.extractTopic(processedTranscript()).1
             .replacingOccurrences(

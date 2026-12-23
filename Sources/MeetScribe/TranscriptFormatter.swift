@@ -30,44 +30,171 @@ enum TranscriptFormatter {
     /// track is authoritative for remote speech.
     static func suppressEcho(mic: [WhisperSegment], system: [WhisperSegment]) -> [WhisperSegment] {
         guard !system.isEmpty else { return mic }
-        return mic.filter { m in
-            let mText = echoNormalize(m.text)
-            guard !mText.isEmpty else { return true }
-            let overlapping = system.filter {
-                m.start < $0.end + echoTimeSlack && m.end > $0.start - echoTimeSlack
-            }
-            let window = overlapping.map { echoNormalize($0.text) }.joined(separator: " ")
-            if containsWords(window, mText) { return false }
-            // Misheard echo ("empresaria" for "empresa de IA"): most mic words appear
-            // in the same order in what the remote side said at that moment.
-            let micWords = mText.split(separator: " ").map(String.init)
-            if micWords.count >= echoMinimumOrderedWords,
-               orderedMatchCount(micWords, window.split(separator: " ").map(String.init)) * 100
-                   >= micWords.count * echoOrderedMatchPercent
-            {
-                return false
-            }
-            for s in overlapping {
-                let sText = echoNormalize(s.text)
-                let micTokens = mText.split(separator: " ").map(String.init)
-                let systemTokens = sText.split(separator: " ").map(String.init)
-                // A short remote interjection ("¿Qué?") inside the user's own sentence
-                // is not evidence that the sentence is echo.
-                if systemTokens.count >= 3, containsWords(mText, sText) { return false }
-                let overlap = tokenOverlap(micTokens, systemTokens)
-                let shorterCount = min(micTokens.count, systemTokens.count)
-                let longerCount = max(micTokens.count, systemTokens.count)
-                if shorterCount >= 3,
-                   overlap >= 3,
-                   Double(overlap) / Double(shorterCount) >= 0.75,
-                   Double(overlap) / Double(longerCount) >= 0.45
-                {
-                    return false
+        return mic.compactMap { segment in
+            guard !echoNormalize(segment.text).isEmpty else { return segment }
+            let overlapping = system
+                .filter {
+                    segment.start < $0.end + echoTimeSlack && segment.end > $0.start - echoTimeSlack
                 }
+                .map { echoNormalize($0.text) }
+            let window = overlapping.joined(separator: " ")
+            if isHeard(segment, in: window) { return nil }
+
+            // Cut the remote words out first: the rules below drop a segment whole,
+            // and what is left may be the user's own reply. Speech that starts
+            // after the segment ends cannot be its echo.
+            let heardSoFar = system
+                .filter {
+                    $0.start < segment.end && segment.start < $0.end + echoTimeSlack
+                }
+                .map { echoWords($0.text).map(\.normalized) }
+                .filter { !$0.isEmpty }
+            guard let own = removingEcho(heardSoFar, from: segment) else { return nil }
+            guard own == segment || isOwnReply(own, in: window) else { return nil }
+
+            let ownTokens = echoNormalize(own.text).split(separator: " ").map(String.init)
+            let isMisheardCopy = overlapping.contains { sentence in
+                let sentenceTokens = sentence.split(separator: " ").map(String.init)
+                let overlap = tokenOverlap(ownTokens, sentenceTokens)
+                let shorterCount = min(ownTokens.count, sentenceTokens.count)
+                let longerCount = max(ownTokens.count, sentenceTokens.count)
+                return shorterCount >= 3
+                    && overlap >= 3
+                    && Double(overlap) / Double(shorterCount) >= 0.75
+                    && Double(overlap) / Double(longerCount) >= 0.45
             }
-            return true
+            return isMisheardCopy ? nil : own
         }
     }
+
+    /// The whole segment is something the remote side said at that moment.
+    private static func isHeard(_ segment: WhisperSegment, in window: String) -> Bool {
+        let text = echoNormalize(segment.text)
+        if containsWords(window, text) { return true }
+        // Misheard echo ("empresaria" for "empresa de IA"): most mic words appear
+        // in the same order in what the remote side said at that moment.
+        let words = text.split(separator: " ").map(String.init)
+        return words.count >= echoMinimumOrderedWords
+            && orderedMatchCount(words, window.split(separator: " ").map(String.init)) * 100
+                >= words.count * echoOrderedMatchPercent
+    }
+
+    /// What is left next to removed echo is kept unless it is the same echo
+    /// misheard: most of its words, in order, within one short stretch of remote
+    /// speech. Common words scattered over a long stretch prove nothing.
+    private static func isOwnReply(_ rest: WhisperSegment, in window: String) -> Bool {
+        let words = echoWords(rest.text).map(\.normalized)
+        let heard = window.split(separator: " ").map(String.init)
+        guard !words.isEmpty else { return false }
+        if words.count < echoMinimumOrderedWords {
+            return words.contains { !heard.contains($0) }
+        }
+        let stretch = words.count + words.count / 2
+        let lastStart = max(0, heard.count - stretch)
+        return !(0...lastStart).contains { start in
+            let nearby = Array(heard[start..<min(heard.count, start + stretch)])
+            return orderedMatchCount(words, nearby) * 100
+                >= words.count * echoLeftoverMatchPercent
+        }
+    }
+
+    private struct EchoWord {
+        let position: Int
+        var text: String
+        let normalized: String
+    }
+
+    /// Words with their comparable form. A lone symbol ("50 %") stays attached to
+    /// the word before it, so it never breaks a match.
+    private static func echoWords(_ text: String) -> [EchoWord] {
+        text.split(whereSeparator: \.isWhitespace).reduce(into: []) { words, piece in
+            let normalized = echoNormalize(String(piece))
+            if normalized.isEmpty, !words.isEmpty {
+                words[words.count - 1].text += " " + piece
+            } else if !normalized.isEmpty {
+                words.append(EchoWord(
+                    position: words.count, text: String(piece), normalized: normalized))
+            }
+        }
+    }
+
+    /// Whisper joins remote speech picked up by the microphone and the user's own
+    /// words into one segment. Removes complete remote sentences and the remote
+    /// words at either end, and keeps what the user said. Nil when nothing is left.
+    private static func removingEcho(
+        _ sentences: [[String]],
+        from segment: WhisperSegment
+    ) -> WhisperSegment? {
+        let all = echoWords(segment.text)
+        guard !all.isEmpty else { return segment }
+        var words = all
+        let head = echoRun(at: .start, of: words.map(\.normalized), in: sentences)
+        words.removeFirst(head)
+        let tail = echoRun(at: .end, of: words.map(\.normalized), in: sentences)
+        words.removeLast(tail)
+        for sentence in sentences where sentence.count >= 3 && words.count >= sentence.count {
+            let current = words.map(\.normalized)
+            if let start = (0...(current.count - sentence.count)).first(where: {
+                Array(current[$0..<($0 + sentence.count)]) == sentence
+            }) {
+                words.removeSubrange(start..<(start + sentence.count))
+            }
+        }
+        guard words.count < all.count else { return segment }
+        guard let first = words.first?.position, let last = words.last?.position
+        else { return nil }
+        let secondsPerWord = (segment.end - segment.start) / Double(all.count)
+        return WhisperSegment(
+            start: segment.start + Double(first) * secondsPerWord,
+            end: segment.end - Double(all.count - 1 - last) * secondsPerWord,
+            text: words.map(\.text).joined(separator: " "))
+    }
+
+    private enum EchoEdge { case start, end }
+
+    /// Number of words at one edge of `words` that echo the remote side.
+    ///
+    /// Echo before a reply runs to the end of a remote sentence, and echo after
+    /// the user's words begins at the start of one. A run that does neither must be
+    /// longer, because two people often share a phrase like "I think we should".
+    /// The first word or two may be misheard, but only in place of other remote
+    /// words: anything beyond the remote sentence is the user's.
+    private static func echoRun(
+        at edge: EchoEdge,
+        of words: [String],
+        in sentences: [[String]]
+    ) -> Int {
+        let heard = sentences.flatMap { $0 }
+        var boundary = 0
+        // Index just past each sentence, counted from the edge being matched.
+        var boundaries = Set(sentences.map { boundary += $0.count; return boundary })
+        let own: [String], remote: [String]
+        switch edge {
+        case .start:
+            (own, remote) = (words, heard)
+        case .end:
+            (own, remote) = (words.reversed(), heard.reversed())
+            boundaries = Set(boundaries.map { heard.count - $0 }).union([heard.count])
+        }
+        for skipped in 0...maximumMisheardEdgeWords where skipped < own.count {
+            var longest = 0
+            for offset in remote.indices where offset >= skipped {
+                var length = 0
+                while skipped + length < own.count, offset + length < remote.count,
+                      own[skipped + length] == remote[offset + length] { length += 1 }
+                let minimum = boundaries.contains(offset + length)
+                    ? echoMinimumEdgeWords : echoMinimumUnboundedWords
+                if length >= minimum + skipped { longest = max(longest, length) }
+            }
+            if longest > 0 { return skipped + longest }
+        }
+        return 0
+    }
+
+    static let echoMinimumEdgeWords = 4
+    static let echoMinimumUnboundedWords = 6
+    static let maximumMisheardEdgeWords = 2
+    static let echoLeftoverMatchPercent = 60
 
     /// Whole-word containment, so "sí" is not found inside "así".
     private static func containsWords(_ text: String, _ words: String) -> Bool {

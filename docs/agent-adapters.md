@@ -16,11 +16,11 @@ topic or returns an invalid topic, MeetScribe accepts an otherwise safe cleaned
 transcript and names the note from its summary, or from the raw Whisper text
 when the summary has no usable topic. The remaining output must:
 
-- Preserve YAML frontmatter exactly
+- Preserve YAML frontmatter and the metadata comment exactly; if only those were
+  edited, MeetScribe puts the originals back
 - Add `## Summary` before `## Transcript`
 - Optionally add `## Decisions` and `## Action items` lists between them, only for
   what the meeting explicitly settled or assigned
-- Preserve the trailing `<!-- meetscribe: ... -->` metadata comment exactly
 - Preserve every timestamp and `**Me:**` / `**Them:**` turn marker in order
 - Preserve enough recognizable source words in every non-empty turn and at
   least 85% of the transcript tokens overall

@@ -127,8 +127,9 @@ enum TranscriptProcessorSupport {
     /// changes remain fatal because they cannot be repaired without guessing.
     static func safeProcessedTranscript(
         original: String,
-        processed: String
+        processed agentOutput: String
     ) -> Result<String, TranscriptValidationFailure> {
+        let processed = restoringFixedParts(original: original, processed: agentOutput)
         guard let failure = validationFailure(
             original: original,
             processed: processed)
@@ -139,6 +140,28 @@ enum TranscriptProcessorSupport {
                   processed: processed)
         else { return .failure(failure) }
         return .success(repaired)
+    }
+
+    /// The frontmatter and the metadata comment are ours, so an agent that edits
+    /// them loses nothing: put the originals back around what it wrote. A missing
+    /// comment is not repaired, because it means the output was cut off.
+    private static func restoringFixedParts(original: String, processed: String) -> String {
+        guard let header = frontmatter(in: original),
+              let comment = metadataComment(in: original),
+              frontmatter(in: processed) != header || metadataComment(in: processed) != comment,
+              let summary = processed.range(
+                  of: #"(?m)^## Summary[ \t]*$"#, options: .regularExpression),
+              // A section above the summary would be lost.
+              !processed[..<summary.lowerBound].contains("\n## "),
+              let editedComment = processed.range(
+                  of: #"<!-- meetscribe:[\s\S]*?-->"#,
+                  options: .regularExpression,
+                  range: summary.upperBound..<processed.endIndex)
+        else { return processed }
+        // Whatever follows the comment is the agent talking, not the transcript.
+        let body = processed[summary.lowerBound..<editedComment.lowerBound]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return header + "\n\n" + body + "\n\n" + comment + "\n"
     }
 
     static func validationFailure(

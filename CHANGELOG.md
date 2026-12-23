@@ -35,6 +35,8 @@ The project follows semantic versioning once public releases begin.
 
 ### Fixed
 
+- Your own words are kept when the microphone joined them to an echo of the remote side; before, the whole sentence was dropped or the echo stayed in it
+- A transcript agent that edits the frontmatter or the metadata comment no longer fails the note: the original parts are restored
 - Notes whose topic the agent omits are named from its summary instead of the most frequent words of the conversation (`let-say`, `last-week`), and agent topics longer than three words are shortened to their first meaningful words instead of discarded
 - A recording with no linked meeting that hears nothing for three minutes warns during the recording instead of ending as an empty transcript
 - The menu and the recordings browser refresh when notes are moved, renamed, or deleted outside the app, and when the output folder changes

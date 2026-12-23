@@ -122,6 +122,87 @@ final class TranscriptFormatterTests: XCTestCase {
         XCTAssertEqual(TranscriptFormatter.suppressEcho(mic: mic, system: system), mic)
     }
 
+    func testEchoAtTheEdgesOfOwnSentenceIsTrimmed() {
+        let system = [
+            seg(100, 104, "Do I always have to come to you and ask for specific changes?"),
+            seg(110, 113, "Okay, so date for date to get the timeline."),
+        ]
+        let trimmed = TranscriptFormatter.suppressEcho(
+            mic: [
+                seg(102, 108, "have to come to you and ask for specific changes um I want to get involved"),
+                seg(107, 112, "we keep it as clean as possible okay so date for date to get the timeline"),
+            ],
+            system: system)
+
+        XCTAssertEqual(
+            trimmed.map(\.text),
+            ["um I want to get involved", "we keep it as clean as possible"])
+        guard trimmed.count == 2 else { return }
+        XCTAssertEqual(trimmed[0].start, 102 + 6 * 10 / 16, accuracy: 0.01)
+        XCTAssertEqual(trimmed[0].end, 108, accuracy: 0.01)
+        XCTAssertEqual(trimmed[1].start, 107, accuracy: 0.01)
+        XCTAssertLessThan(trimmed[1].end, 110)
+    }
+
+    func testEchoAfterMisheardWordIsTrimmed() {
+        let system = [seg(10, 13, "Where did you take this mapping from?")]
+        let mic = [seg(11, 16, "what did you take this mapping from I guess it came through the import")]
+        XCTAssertEqual(
+            TranscriptFormatter.suppressEcho(mic: mic, system: system).map(\.text),
+            ["I guess it came through the import"])
+    }
+
+    func testOwnWordsAroundEchoedSentenceAreKept() {
+        let system = [seg(10, 12, "The build is green")]
+        let mic = [seg(9, 15, "Perfect thanks team the build is green so let me ship it now")]
+        XCTAssertEqual(
+            TranscriptFormatter.suppressEcho(mic: mic, system: system).map(\.text),
+            ["Perfect thanks team so let me ship it now"])
+    }
+
+    func testReplyAfterShortEchoedQuestionStartsAfterIt() throws {
+        let own = try XCTUnwrap(TranscriptFormatter.suppressEcho(
+            mic: [seg(10, 14, "are you sure yes I checked it this morning")],
+            system: [seg(10.1, 11, "Are you sure?")]).first)
+        XCTAssertEqual(own.text, "yes I checked it this morning")
+        XCTAssertGreaterThan(own.start, 11)
+        XCTAssertEqual(own.end, 14, accuracy: 0.01)
+    }
+
+    func testOwnWordsNextToEchoSurvive() {
+        let cases: [(name: String, system: [WhisperSegment], mic: WhisperSegment, expected: [String])] = [
+            ("short reply",
+             [seg(10, 13, "Can you send me the report by Friday?")],
+             seg(11, 15, "the report by Friday yes sure"), ["yes sure"]),
+            ("reply after the remote sentence is not misheard echo",
+             [seg(12, 14, "Do you want me to send the report?")],
+             seg(9, 16, "I checked the numbers this morning with Anna you want me to send the report yes please"),
+             ["I checked the numbers this morning with Anna you want me to send the report yes please"]),
+            ("shared phrase",
+             [seg(10, 13, "I think we should ship the release on Thursday")],
+             seg(12, 16, "I think we should wait for the support team to be ready"),
+             ["I think we should wait for the support team to be ready"]),
+            ("common words across remote speech",
+             [seg(8, 12, "So I think we can leave that one for the next week"),
+              seg(12, 15, "Can you maybe also send the deck to Anna before lunch today")],
+             seg(12, 18, "maybe also send the deck to Anna I can do it for next Monday"),
+             ["I can do it for next Monday"]),
+            ("remote repeats the user afterwards",
+             [seg(14.5, 16, "We can ship it on Friday, great")],
+             seg(10, 14, "we can ship it on Friday if the tests pass overnight and nobody finds another blocker"),
+             ["we can ship it on Friday if the tests pass overnight and nobody finds another blocker"]),
+            ("symbols",
+             [seg(10, 12, "Baja el 50 % de los costes")],
+             seg(10, 16, "baja el 50 % de los costes vale pues entonces yo preparo la propuesta para mañana"),
+             ["vale pues entonces yo preparo la propuesta para mañana"]),
+        ]
+        for item in cases {
+            XCTAssertEqual(
+                TranscriptFormatter.suppressEcho(mic: [item.mic], system: item.system).map(\.text),
+                item.expected, item.name)
+        }
+    }
+
     func testEchoSuppressionMatchesWholeWordsOnly() {
         let system = [seg(10, 12, "así")]
         let mic = [seg(10.2, 11, "sí")]
