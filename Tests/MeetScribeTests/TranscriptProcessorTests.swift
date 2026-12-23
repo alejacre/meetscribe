@@ -94,6 +94,17 @@ final class TranscriptProcessorTests: XCTestCase {
             .failure(.turnMarkersChanged))
     }
 
+    func testDecisionsAndActionItemsBeforeTranscriptAreAccepted() {
+        let processed = TranscriptProcessorSupport.extractTopic(processedTranscript()).1
+            .replacingOccurrences(
+                of: "## Transcript",
+                with: "## Decisions\n\n- Ship it.\n\n## Action items\n\n- Me: write it down\n\n## Transcript")
+        XCTAssertTrue(processed.contains("## Action items"))
+        XCTAssertNil(TranscriptProcessorSupport.validationFailure(
+            original: originalTranscript(),
+            processed: processed))
+    }
+
     func testFactoryBuildsOnlyKiroProvider() {
         XCTAssertNil(TranscriptProcessorFactory.make(configuration: .disabled))
         XCTAssertEqual(

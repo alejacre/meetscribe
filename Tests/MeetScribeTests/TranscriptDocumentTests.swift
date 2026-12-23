@@ -29,7 +29,7 @@ final class TranscriptDocumentTests: XCTestCase {
             markdown,
             filename: "2026-08-20-product-review")
 
-        XCTAssertEqual(document.title, "2026-08-20-product-review")
+        XCTAssertEqual(document.title, "Product review")
         XCTAssertEqual(document.date, "2026-08-20")
         XCTAssertEqual(document.tags, ["meeting", "transcript", "product"])
         XCTAssertEqual(
@@ -55,6 +55,66 @@ final class TranscriptDocumentTests: XCTestCase {
         XCTAssertNil(document.unstructuredTranscript)
     }
 
+    func testTitlesReadAsNames() {
+        for (filename, title) in [
+            ("2026-08-20-ai-release-plan", "AI release plan"),
+            ("2026-08-20-planificación-q3", "Planificación Q3"),
+            ("2026-08-20-manual-2", "Manual 2"),
+            ("notes", "Notes"),
+            ("2026-08-20-", "2026-08-20-"),
+        ] {
+            XCTAssertEqual(TranscriptDocument.title(from: filename), title)
+        }
+    }
+
+    func testDurationsAndTimestamps() {
+        XCTAssertEqual(TranscriptDocument.shortDuration("00:00:09"), "9 s")
+        XCTAssertEqual(TranscriptDocument.shortDuration("00:28:59"), "29 min")
+        XCTAssertEqual(TranscriptDocument.shortDuration("00:59:40"), "1 h 0 min")
+        XCTAssertEqual(TranscriptDocument.shortDuration("01:04:30"), "1 h 5 min")
+        XCTAssertNil(TranscriptDocument.shortDuration("soon"))
+        XCTAssertEqual(TranscriptDocument.seconds(from: "01:02:03"), 3_723)
+        XCTAssertNil(TranscriptDocument.seconds(from: "02:03"))
+    }
+
+    func testActionItemsAndShareText() {
+        let document = TranscriptDocument.parse(
+            """
+            ## Summary
+            Plan reviewed.
+
+            ## Decisions
+            - Ship on Thursday.
+
+            ## Action items
+            - Me: write the rollback steps
+            • Dana: confirm the rota
+
+            ## Transcript
+            [00:00:03] **Me:** Welcome.
+            """,
+            filename: "2026-08-20-release-plan")
+
+        XCTAssertEqual(
+            document.actionItems,
+            ["Me: write the rollback steps", "Dana: confirm the rota"])
+        XCTAssertEqual(document.shareText, """
+            Release plan
+
+            Plan reviewed.
+
+            Decisions
+            - Ship on Thursday.
+
+            Action items
+            - Me: write the rollback steps
+            - Dana: confirm the rota
+            """)
+        XCTAssertTrue(document.searchableText.contains("confirm the rota"))
+        XCTAssertNil(TranscriptDocument.parse(
+            "## Transcript\n[00:00:03] **Me:** Hi.", filename: "a").shareText)
+    }
+
     func testSearchableTextIncludesTranscriptAndDecisions() {
         let document = TranscriptDocument.parse(
             """
@@ -75,7 +135,7 @@ final class TranscriptDocumentTests: XCTestCase {
             "## Transcript\nA legacy transcript without timestamped turns.",
             filename: "manual")
 
-        XCTAssertEqual(document.title, "manual")
+        XCTAssertEqual(document.title, "Manual")
         XCTAssertNil(document.summary)
         XCTAssertTrue(document.decisions.isEmpty)
         XCTAssertTrue(document.turns.isEmpty)

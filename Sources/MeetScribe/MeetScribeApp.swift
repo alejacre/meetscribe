@@ -132,7 +132,7 @@ struct MeetScribeApp: App {
                 Menu("Recent recordings") {
                     ForEach(state.menuRecordings) { record in
                         let session = RecordingSession(existingNote: record.noteURL)
-                        Menu(record.basename) {
+                        Menu(menuTitle(record)) {
                             Button("Open transcript") {
                                 withCurrent(record) {
                                     state.recordingBrowserSelection = $0.noteURL
@@ -230,7 +230,10 @@ struct MeetScribeApp: App {
                 state: state,
                 onRetryTranscription: coordinator.retryTranscription,
                 onRetryProcessing: coordinator.retryTranscriptProcessing,
-                onRetryPublication: coordinator.retryPublication)
+                onRetryPublication: coordinator.retryPublication,
+                onMoveToTrash: { record, onFailure in
+                    withCurrent(record) { coordinator.moveToTrash($0, onFailure: onFailure) }
+                })
         }
             .defaultSize(width: 1080, height: 720)
         Window("MeetScribe Setup", id: "setup") { SetupView() }
@@ -254,10 +257,16 @@ struct MeetScribeApp: App {
     }
 
     private func copySummary(_ rec: RecordingSession) {
-        guard let md = try? String(contentsOf: rec.transcriptMD, encoding: .utf8),
-              let summary = TranscriptFormatter.extractSummary(md) else { return }
+        guard let summary = try? TranscriptDocument.load(from: rec.transcriptMD).shareText
+        else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(summary, forType: .string)
+    }
+
+    private func menuTitle(_ record: RecordingRecord) -> String {
+        let title = TranscriptDocument.title(from: record.basename)
+        guard let date = record.manifest?.startedAt else { return title }
+        return title + ", " + date.formatted(.dateTime.day().month(.abbreviated))
     }
 
     private func openRecordingBrowser() {

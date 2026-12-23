@@ -155,19 +155,27 @@ struct RecordingsView: View {
     private let onRetryTranscription: (URL) -> Void
     private let onRetryProcessing: (URL) -> Void
     private let onRetryPublication: (URL) -> Void
+    /// Calls back with a reason when the recording could not be moved.
+    private let onMoveToTrash: (RecordingRecord, @escaping @MainActor (String) -> Void) -> Void
+    @State private var trashCandidate: RecordingRecord?
+    @State private var trashFailure: String?
+    // Not observed here: only the bar redraws while audio plays.
+    @State private var playback = AudioPlayback()
 
     init(
         state: AppState,
         root: URL? = nil,
         onRetryTranscription: @escaping (URL) -> Void = { _ in },
         onRetryProcessing: @escaping (URL) -> Void = { _ in },
-        onRetryPublication: @escaping (URL) -> Void = { _ in }
+        onRetryPublication: @escaping (URL) -> Void = { _ in },
+        onMoveToTrash: @escaping (RecordingRecord, @escaping @MainActor (String) -> Void) -> Void = { _, _ in }
     ) {
         _state = ObservedObject(wrappedValue: state)
         rootOverride = root
         self.onRetryTranscription = onRetryTranscription
         self.onRetryProcessing = onRetryProcessing
         self.onRetryPublication = onRetryPublication
+        self.onMoveToTrash = onMoveToTrash
         _model = StateObject(wrappedValue: RecordingsViewModel(
             root: root ?? Settings().outputFolder))
     }
@@ -178,6 +186,18 @@ struct RecordingsView: View {
                 .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 340)
         } detail: {
             detail
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if selectedAudio.url != nil {
+                        VStack(spacing: 0) {
+                            Divider()
+                            AudioPlaybackBar(playback: playback)
+                        }
+                    }
+                }
+                .onChange(of: selectedAudio, initial: true) { _, audio in
+                    playback.select(audio.url, recordingID: audio.recordingID)
+                }
+                .onDisappear { playback.stop() }
         }
         .searchable(text: $model.query, placement: .sidebar, prompt: "Search transcripts")
         .searchFocused($searchFocused)
@@ -224,14 +244,14 @@ struct RecordingsView: View {
                 .help("Open transcript in the default Markdown app")
 
                 Button {
-                    guard let record = model.selectedRecording else { return }
-                    NSWorkspace.shared.open(
-                        RecordingSession(existingNote: record.noteURL).mixURL)
+                    guard let text = selectedShareText else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
                 } label: {
-                    Label("Play Audio", systemImage: "play.circle")
+                    Label("Copy Summary", systemImage: "doc.on.doc")
                 }
-                .disabled(!selectedAudioExists)
-                .help("Play recording audio")
+                .disabled(selectedShareText == nil)
+                .help("Copy summary, decisions, and action items")
 
                 Button {
                     guard let record = model.selectedRecording else { return }
@@ -243,7 +263,39 @@ struct RecordingsView: View {
                 }
                 .disabled(model.selectedRecording == nil)
                 .help("Show recording in Finder")
+
+                Button {
+                    trashCandidate = model.selectedRecording
+                } label: {
+                    Label("Move to Trash", systemImage: "trash")
+                }
+                .disabled(model.selectedRecording == nil)
+                .help("Move recording and transcript to Trash")
             }
+        }
+        .confirmationDialog(
+            "Move \u{201C}\(trashCandidate.map { TranscriptDocument.title(from: $0.basename) } ?? "")\u{201D} to Trash?",
+            isPresented: Binding(
+                get: { trashCandidate != nil },
+                set: { if !$0 { trashCandidate = nil } }),
+            presenting: trashCandidate
+        ) { record in
+            Button("Move to Trash", role: .destructive) {
+                onMoveToTrash(record) { trashFailure = $0 }
+            }
+        } message: { _ in
+            Text("The transcript and its audio can be restored from the Trash.")
+        }
+        .alert(
+            "Could not move to Trash",
+            isPresented: Binding(
+                get: { trashFailure != nil },
+                set: { if !$0 { trashFailure = nil } }),
+            presenting: trashFailure
+        ) { _ in
+            Button("OK") {}
+        } message: { reason in
+            Text(reason)
         }
     }
 
@@ -299,6 +351,7 @@ struct RecordingsView: View {
                 TranscriptDetailView(
                     record: record,
                     document: document,
+                    onPlay: selectedAudio.url == nil ? nil : { playback.play(from: $0) },
                     onRetryProcessing: {
                         onRetryProcessing(record.noteURL)
                     },
@@ -311,9 +364,9 @@ struct RecordingsView: View {
                 } description: {
                     if let failure = record.manifest?.failure {
                         Text(
-                            "\(failure.message)\n\nThe audio is retained locally. Retry transcription from the menu bar.")
+                            "\(failure.message)\n\nThe audio is retained locally.")
                     } else {
-                        Text("The audio is retained locally. Retry transcription from the menu bar.")
+                        Text("The audio is retained locally.")
                     }
                 } actions: {
                     Button("Retry transcription") {
@@ -345,10 +398,21 @@ struct RecordingsView: View {
             }
     }
 
-    private var selectedAudioExists: Bool {
-        guard let record = model.selectedRecording else { return false }
-        return FileManager.default.fileExists(
-            atPath: RecordingSession(existingNote: record.noteURL).mixURL.path)
+    private struct SelectedAudio: Equatable {
+        var url: URL?
+        var recordingID: String?
+    }
+
+    private var selectedAudio: SelectedAudio {
+        guard let record = model.selectedRecording else { return SelectedAudio() }
+        let url = RecordingSession(existingNote: record.noteURL).mixURL
+        return SelectedAudio(
+            url: FileManager.default.fileExists(atPath: url.path) ? url : nil,
+            recordingID: record.manifest?.id.uuidString ?? record.id)
+    }
+
+    private var selectedShareText: String? {
+        model.selectedRecording.flatMap { model.documents[$0.id]?.shareText }
     }
 
     private func focusSearchIfRequested() {
@@ -395,6 +459,10 @@ struct RecordingRow: View {
                         Text("·")
                         Text(app.capitalized)
                     }
+                    if let duration = document?.duration.flatMap(TranscriptDocument.shortDuration) {
+                        Text("·")
+                        Text(duration)
+                    }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -422,6 +490,8 @@ struct RecordingRow: View {
 struct TranscriptDetailView: View {
     let record: RecordingRecord
     let document: TranscriptDocument
+    /// Plays the recording from a moment; nil when its audio is gone.
+    var onPlay: ((TimeInterval) -> Void)?
     var onRetryProcessing: () -> Void = {}
     var onRetryPublication: () -> Void = {}
 
@@ -478,6 +548,20 @@ struct TranscriptDetailView: View {
                         }
                     }
                 }
+                if !document.actionItems.isEmpty {
+                    transcriptSection("Action items") {
+                        VStack(alignment: .leading, spacing: 9) {
+                            ForEach(Array(document.actionItems.enumerated()), id: \.offset) { _, item in
+                                HStack(alignment: .firstTextBaseline, spacing: 9) {
+                                    Image(systemName: "arrow.right.circle")
+                                        .foregroundStyle(Color.accentColor)
+                                    Text(item)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
+                    }
+                }
                 transcriptSection("Transcript") {
                     if let unstructured = document.unstructuredTranscript {
                         Text(unstructured)
@@ -492,7 +576,7 @@ struct TranscriptDetailView: View {
                     } else if !document.turns.isEmpty {
                         LazyVStack(spacing: 0) {
                             ForEach(Array(document.turns.enumerated()), id: \.offset) { index, turn in
-                                TranscriptTurnRow(turn: turn)
+                                TranscriptTurnRow(turn: turn, onPlay: onPlay)
                                 if index < document.turns.count - 1 {
                                     Divider()
                                 }
@@ -522,7 +606,7 @@ struct TranscriptDetailView: View {
                     Label(app.capitalized, systemImage: "video")
                 }
                 if let duration = document.duration {
-                    Label(duration, systemImage: "clock")
+                    Label(TranscriptDocument.shortDuration(duration) ?? duration, systemImage: "clock")
                 }
             }
             .font(.callout)
@@ -541,7 +625,9 @@ struct TranscriptDetailView: View {
         guard let parsed = RecordingSession.headerDateFormatter.date(from: date) else {
             return date
         }
-        return parsed.formatted(date: .long, time: .omitted)
+        let day = parsed.formatted(date: .long, time: .omitted)
+        guard let start = record.manifest?.startedAt else { return day }
+        return day + ", " + start.formatted(date: .omitted, time: .shortened)
     }
 
     private func transcriptSection<Content: View>(
@@ -558,13 +644,14 @@ struct TranscriptDetailView: View {
 
 struct TranscriptTurnRow: View {
     let turn: TranscriptTurn
+    /// Plays the recording from this turn; nil when its audio is gone.
+    var onPlay: ((TimeInterval) -> Void)?
 
     var body: some View {
         Grid(alignment: .topLeading, horizontalSpacing: 16) {
             GridRow {
-                Text(turn.timestamp)
+                timestamp
                     .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.tertiary)
                     .frame(width: 64, alignment: .leading)
                 Text(turn.speaker)
                     .font(.callout.weight(.semibold))
@@ -577,6 +664,18 @@ struct TranscriptTurnRow: View {
             }
         }
         .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private var timestamp: some View {
+        if let onPlay, let seconds = TranscriptDocument.seconds(from: turn.timestamp) {
+            Button(turn.timestamp) { onPlay(seconds) }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Play from here")
+        } else {
+            Text(turn.timestamp).foregroundStyle(.tertiary)
+        }
     }
 
     private var speakerColor: Color {

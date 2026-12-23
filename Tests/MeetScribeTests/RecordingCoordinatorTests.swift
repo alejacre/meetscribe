@@ -950,11 +950,13 @@ final class RecordingCoordinatorTests: XCTestCase {
         await coordinator.startRecording()
         let session = try XCTUnwrap(recorder.session)
         coordinator.retryTranscription(note: session.noteURL)
+        var refusal: String?
         coordinator.moveToTrash(RecordingRecord(
             noteURL: session.noteURL,
             assetDir: session.assetDir,
             modifiedAt: Date(),
-            manifest: nil))
+            manifest: nil), onFailure: { refusal = $0 })
+        XCTAssertTrue(refusal?.contains("still being recorded") == true)
         try await Task.sleep(for: .milliseconds(50))
 
         XCTAssertEqual(transcriptionCalls.value, 0)

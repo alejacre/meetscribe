@@ -13,11 +13,13 @@ The required first line is:
 
 It is removed before the note is saved and renames the note. If Kiro omits the
 topic or returns an invalid topic, MeetScribe accepts an otherwise safe cleaned
-transcript and keeps the deterministic local topic derived from the raw Whisper
-text. The remaining output must:
+transcript and names the note from its summary, or from the raw Whisper text
+when the summary has no usable topic. The remaining output must:
 
 - Preserve YAML frontmatter exactly
 - Add `## Summary` before `## Transcript`
+- Optionally add `## Decisions` and `## Action items` lists between them, only for
+  what the meeting explicitly settled or assigned
 - Preserve the trailing `<!-- meetscribe: ... -->` metadata comment exactly
 - Preserve every timestamp and `**Me:**` / `**Them:**` turn marker in order
 - Preserve enough recognizable source words in every non-empty turn and at
@@ -36,6 +38,12 @@ tags: [meeting, transcript]
 
 ## Summary
 The team reviewed the project.
+
+## Decisions
+- Ship on Thursday.
+
+## Action items
+- Me: write the rollback steps, by Wednesday
 
 ## Transcript
 [00:00:03] **Me:** Welcome.

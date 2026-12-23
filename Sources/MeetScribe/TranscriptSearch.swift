@@ -102,8 +102,10 @@ actor TranscriptSearchIndex {
         for markdown in notes {
             guard !Task.isCancelled else { return [] }
             let path = markdown.standardizedFileURL.path
-            let filenameMatches = markdown.deletingPathExtension().lastPathComponent
-                .localizedCaseInsensitiveContains(normalizedQuery)
+            // The list shows a readable title; the file name still matches too.
+            let filename = markdown.deletingPathExtension().lastPathComponent
+            let filenameMatches = [filename, TranscriptDocument.title(from: filename)]
+                .contains { $0.localizedCaseInsensitiveContains(normalizedQuery) }
             guard filenameMatches || entries[path]?.lines.contains(where: {
                 $0.localizedCaseInsensitiveContains(normalizedQuery)
             }) == true

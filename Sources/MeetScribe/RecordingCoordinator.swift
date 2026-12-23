@@ -756,17 +756,31 @@ final class RecordingCoordinator: ObservableObject {
             destinationConfiguration: settings.destinationConfiguration)
     }
 
-    func moveToTrash(_ recording: RecordingRecord) {
-        guard !isRecordingInProgress(recording.assetDir) else { return }
+    func moveToTrash(
+        _ recording: RecordingRecord,
+        onFailure: @escaping @MainActor (String) -> Void = { _ in }
+    ) {
+        func fail(_ reason: String) {
+            state.lastError = reason
+            onFailure(reason)
+        }
+        guard !isRecordingInProgress(recording.assetDir) else {
+            if let reason = state.lastError { onFailure(reason) }
+            return
+        }
         guard !backgroundWork.isWorking(on: recording.assetDir) else {
-            state.lastError = "Wait for transcription or publishing to finish before moving this recording to Trash."
+            fail("Wait for transcription or publishing to finish before moving this recording to Trash.")
             return
         }
         var items = [recording.assetDir]
         if recording.hasTranscript { items.append(recording.noteURL) }
         NSWorkspace.shared.recycle(items) { [weak self] _, error in
             Task { @MainActor in
-                if let error { self?.state.lastError = "Could not move recording to Trash: \(error.localizedDescription)" }
+                if let error {
+                    let reason = "Could not move recording to Trash: \(error.localizedDescription)"
+                    self?.state.lastError = reason
+                    onFailure(reason)
+                }
                 self?.refreshRecent()
             }
         }

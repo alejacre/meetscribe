@@ -69,7 +69,7 @@ flowchart LR
 - Configurable triggers for Zoom, Slack, Amazon Chime, Microsoft Teams, FaceTime,
   Webex, and custom macOS bundle identifiers.
 - Native menu bar controls and a recordings browser with full-text search,
-  summaries, decisions, timestamped turns, notifications, launch at login, and
+  summaries, decisions, action items, in-place playback from any timestamp, notifications, launch at login, and
   the `Option+Shift+R` global shortcut.
 - Manual and shortcut capture targets the single detected meeting application
   when unambiguous; otherwise it records all system audio.

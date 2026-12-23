@@ -120,6 +120,20 @@ final class LibraryRefreshTests: XCTestCase {
         XCTAssertEqual(state.menuMeetingPrompts, [zoom])
     }
 
+    func testSearchMatchesTheTitleShownInTheList() async throws {
+        let root = try temporaryRoot()
+        let session = RecordingSession(
+            existingNote: root.appendingPathComponent("2026-12-01-ai-release-plan.md"))
+        try session.createFolder()
+        try Data("body".utf8).write(to: session.noteURL)
+        for query in ["AI release plan", "release-plan", "2026-12-01"] {
+            let matches = await TranscriptSearch.matchingRecordingIDs(query, root: root)
+            XCTAssertEqual(matches.count, 1, query)
+        }
+        let none = await TranscriptSearch.matchingRecordingIDs("release notes", root: root)
+        XCTAssertEqual(none, [])
+    }
+
     func testSelectionFollowsRenamedRecording() async throws {
         let root = try temporaryRoot()
         for name in ["2026-12-01-manual", "2026-12-02-newest"] {

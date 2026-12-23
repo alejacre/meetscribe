@@ -8,6 +8,9 @@ The project follows semantic versioning once public releases begin.
 
 ### Added
 
+- Notes list the decisions and action items that were explicitly agreed, in the language of the meeting
+- The recordings browser plays audio in place, and clicking a timestamp plays from that moment
+- The recordings browser copies the summary with its decisions and action items, and moves a recording to the Trash after confirmation
 - Configurable per-application recording policies: ignore, ask, and automatic
 - Custom meeting applications by bundle identifier
 - Kiro-only transcript processing with stdin delivery, structural validation,
@@ -21,6 +24,7 @@ The project follows semantic versioning once public releases begin.
 
 ### Changed
 
+- Recordings show a readable title, start time, and short duration instead of the file name
 - MLX Whisper installs into MeetScribe-managed directories
 - CI test execution has an explicit process-tree watchdog
 - The production line-coverage gate increases to 75%

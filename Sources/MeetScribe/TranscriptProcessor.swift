@@ -78,8 +78,15 @@ enum TranscriptProcessorSupport {
         keep the YAML frontmatter and trailing <!-- meetscribe: ... --> comment exactly as-is.
 
         The first line must be exactly <!-- topic: <slug> -->, using 1-3 lowercase hyphen-separated words. \
-        Insert a ## Summary section of 2-4 sentences after the frontmatter, followed by ## Transcript and \
-        the complete cleaned transcript. Output only Markdown.
+        Insert a ## Summary section of 2-4 sentences after the frontmatter, without using Me or Them as \
+        names. After it, only when the \
+        meeting explicitly settled something, add a ## Decisions section, and only when someone \
+        explicitly took on or was given a task, a ## Action items section; both are "- " lists, one short \
+        line each, action items as "- Name: task, deadline if stated" with Me for the Me speaker, a name \
+        only if it was said, and no name when the owner is unknown. Leave out ideas, options, and \
+        anything not agreed, and leave out a section that would be empty. Write these sections in the \
+        main language of the meeting, keeping the headings in English. Then ## Transcript and the \
+        complete cleaned transcript. Output only Markdown.
         """
 
     static func timeout(for markdown: String) -> TimeInterval {

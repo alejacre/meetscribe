@@ -12,6 +12,7 @@ struct TranscriptDocument: Equatable, Sendable {
     let tags: [String]
     let summary: String?
     let decisions: [String]
+    let actionItems: [String]
     let turns: [TranscriptTurn]
     let unstructuredTranscript: String?
     let sourceApp: String?
@@ -25,6 +26,7 @@ struct TranscriptDocument: Equatable, Sendable {
             tags.joined(separator: " "),
             summary ?? "",
             decisions.joined(separator: " "),
+            actionItems.joined(separator: " "),
             turns.map { "\($0.speaker) \($0.text)" }.joined(separator: " "),
             unstructuredTranscript ?? "",
             rawMarkdown,
@@ -43,6 +45,7 @@ struct TranscriptDocument: Equatable, Sendable {
         let sections = parseSections(lines)
         let summary = cleanParagraphs(sections["summary"] ?? [])
         let decisions = (sections["decisions"] ?? []).compactMap(cleanListItem)
+        let actionItems = (sections["action items"] ?? []).compactMap(cleanListItem)
         let transcript = parseTranscript(sections["transcript"] ?? [])
         let metadata = parseMetadata(lines)
 
@@ -52,6 +55,7 @@ struct TranscriptDocument: Equatable, Sendable {
             tags: parseTags(frontmatter["tags"]),
             summary: summary.isEmpty ? nil : summary,
             decisions: decisions,
+            actionItems: actionItems,
             turns: transcript.turns,
             unstructuredTranscript: transcript.unstructured,
             sourceApp: metadata["app"],
@@ -59,8 +63,50 @@ struct TranscriptDocument: Equatable, Sendable {
             rawMarkdown: markdown)
     }
 
+    /// Readable name for a note: `2026-08-20-ai-release-plan` is "AI release plan".
     static func title(from filename: String) -> String {
-        filename
+        let withoutDate = filename.replacing(#/^\d{4}-\d{2}-\d{2}-/#, with: "")
+        let words = withoutDate.split(separator: "-").map { word in
+            acronyms.contains(String(word)) ? word.uppercased() : String(word)
+        }
+        guard let first = words.first else { return filename }
+        return ([first.prefix(1).uppercased() + first.dropFirst()] + words.dropFirst())
+            .joined(separator: " ")
+    }
+
+    /// Slugs are lowercase; these read wrong that way.
+    private static let acronyms: Set<String> = [
+        "ai", "api", "aws", "bi", "eu", "faq", "hr", "kpi", "pr", "q1", "q2", "q3", "q4",
+        "qa", "sql", "ui", "uk", "ux",
+    ]
+
+    /// `00:28:59` is "29 min"; `01:04:30` is "1 h 5 min".
+    static func shortDuration(_ duration: String) -> String? {
+        guard let seconds = seconds(from: duration) else { return nil }
+        guard seconds >= 60 else { return "\(Int(seconds)) s" }
+        let minutes = Int((seconds / 60).rounded())
+        return minutes < 60 ? "\(minutes) min" : "\(minutes / 60) h \(minutes % 60) min"
+    }
+
+    static func seconds(from timestamp: String) -> TimeInterval? {
+        let parts = timestamp.split(separator: ":", omittingEmptySubsequences: false).map { Int($0) }
+        guard parts.count == 3, let hours = parts[0], let minutes = parts[1], let seconds = parts[2]
+        else { return nil }
+        return TimeInterval(hours * 3600 + minutes * 60 + seconds)
+    }
+
+    /// Summary, decisions, and action items, ready to paste into a message.
+    /// Nil when the note has none of them.
+    var shareText: String? {
+        func list(_ heading: String, _ items: [String]) -> String? {
+            items.isEmpty ? nil : heading + "\n" + items.map { "- \($0)" }.joined(separator: "\n")
+        }
+        let parts = [
+            summary,
+            list("Decisions", decisions),
+            list("Action items", actionItems),
+        ].compactMap { $0 }
+        return parts.isEmpty ? nil : ([title] + parts).joined(separator: "\n\n")
     }
 
     private static func parseFrontmatter(_ lines: [String]) -> [String: String] {
