@@ -8,6 +8,7 @@ The project follows semantic versioning once public releases begin.
 
 ### Added
 
+- Copy transcript, in the recording menu and the recordings browser, copies the full transcript with timestamps and speakers
 - Notes list the decisions and action items that were explicitly agreed, in the language of the meeting
 - The recordings browser plays audio in place, and clicking a timestamp plays from that moment
 - The recordings browser copies the summary with its decisions and action items, and moves a recording to the Trash after confirmation

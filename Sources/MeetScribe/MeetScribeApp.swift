@@ -141,9 +141,11 @@ struct MeetScribeApp: App {
                             }
                                 .disabled(!record.hasTranscript)
                             Button("Copy summary") {
-                                withCurrent(record) {
-                                    copySummary(RecordingSession(existingNote: $0.noteURL))
-                                }
+                                withCurrent(record) { copy($0, \.shareText) }
+                            }
+                                .disabled(!record.hasTranscript)
+                            Button("Copy transcript") {
+                                withCurrent(record) { copy($0, \.transcriptText) }
                             }
                                 .disabled(!record.hasTranscript)
                             if !record.hasTranscript {
@@ -256,11 +258,16 @@ struct MeetScribeApp: App {
         action(current)
     }
 
-    private func copySummary(_ rec: RecordingSession) {
-        guard let summary = try? TranscriptDocument.load(from: rec.transcriptMD).shareText
-        else { return }
+    private func copy(_ record: RecordingRecord, _ text: KeyPath<TranscriptDocument, String?>) {
+        guard let document = try? TranscriptDocument.load(from: record.noteURL),
+              let text = document[keyPath: text]
+        else {
+            // Nothing to copy: the clipboard still holds its previous content.
+            NSSound.beep()
+            return
+        }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(summary, forType: .string)
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     private func menuTitle(_ record: RecordingRecord) -> String {

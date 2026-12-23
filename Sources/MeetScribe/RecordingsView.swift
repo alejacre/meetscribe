@@ -244,14 +244,20 @@ struct RecordingsView: View {
                 .help("Open transcript in the default Markdown app")
 
                 Button {
-                    guard let text = selectedShareText else { return }
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text, forType: .string)
+                    copy(selectedDocument?.shareText)
                 } label: {
                     Label("Copy Summary", systemImage: "doc.on.doc")
                 }
-                .disabled(selectedShareText == nil)
+                .disabled(selectedDocument?.shareText == nil)
                 .help("Copy summary, decisions, and action items")
+
+                Button {
+                    copy(selectedDocument?.transcriptText)
+                } label: {
+                    Label("Copy Transcript", systemImage: "text.quote")
+                }
+                .disabled(selectedDocument?.transcriptText == nil)
+                .help("Copy the full transcript")
 
                 Button {
                     guard let record = model.selectedRecording else { return }
@@ -411,8 +417,14 @@ struct RecordingsView: View {
             recordingID: record.manifest?.id.uuidString ?? record.id)
     }
 
-    private var selectedShareText: String? {
-        model.selectedRecording.flatMap { model.documents[$0.id]?.shareText }
+    private var selectedDocument: TranscriptDocument? {
+        model.selectedRecording.flatMap { model.documents[$0.id] }
+    }
+
+    private func copy(_ text: String?) {
+        guard let text else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     private func focusSearchIfRequested() {

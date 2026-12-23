@@ -95,6 +95,21 @@ struct TranscriptDocument: Equatable, Sendable {
         return TimeInterval(hours * 3600 + minutes * 60 + seconds)
     }
 
+    /// The transcript exactly as the note stores it, with timestamps and speakers
+    /// but without the summary, frontmatter, or metadata comment. Nil when empty.
+    var transcriptText: String? {
+        guard let heading = rawMarkdown.range(
+            of: #"(?mi)^## [ \t]*Transcript[ \t]*$"#, options: .regularExpression)
+        else { return nil }
+        let body = rawMarkdown[heading.upperBound...]
+        // A section added below the transcript is not part of it.
+        let end = body.range(
+            of: #"(?m)^(## |[ \t]*<!-- meetscribe:)"#, options: .regularExpression)?.lowerBound
+            ?? body.endIndex
+        let text = body[..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
     /// Summary, decisions, and action items, ready to paste into a message.
     /// Nil when the note has none of them.
     var shareText: String? {

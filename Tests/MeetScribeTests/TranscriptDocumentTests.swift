@@ -77,6 +77,24 @@ final class TranscriptDocumentTests: XCTestCase {
         XCTAssertNil(TranscriptDocument.seconds(from: "02:03"))
     }
 
+    func testTranscriptTextIsTheStoredTranscriptOnly() {
+        let turns = "[00:00:03] **Me:** Let's review ## Transcript names.\n\n[00:00:07] **Them:** Green."
+        let document = TranscriptDocument.parse(
+            "---\ndate: 2026-08-20\n---\n\n## Summary\n\nPlan.\n\n## Transcript\n\n\(turns)\n\n"
+                + "<!-- meetscribe: app=zoom, duration=00:00:09 -->\n",
+            filename: "a")
+        XCTAssertEqual(document.transcriptText, turns)
+        XCTAssertEqual(
+            TranscriptDocument.parse("## Transcript\nLegacy text.", filename: "a").transcriptText,
+            "Legacy text.")
+        XCTAssertEqual(
+            TranscriptDocument.parse(
+                "##  transcript\n\(turns)\n\n## My notes\nPrivate.", filename: "a").transcriptText,
+            turns)
+        XCTAssertNil(TranscriptDocument.parse("## Summary\nOnly.", filename: "a").transcriptText)
+        XCTAssertNil(TranscriptDocument.parse("## Transcript\n\n", filename: "a").transcriptText)
+    }
+
     func testActionItemsAndShareText() {
         let document = TranscriptDocument.parse(
             """
