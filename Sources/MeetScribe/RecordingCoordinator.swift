@@ -10,10 +10,13 @@ final class RecordingCoordinator: ObservableObject {
     static let silenceWarningLeadTime: TimeInterval = 60
     /// A capture problem lasting this long is surfaced during the recording.
     static let captureStallInterval: TimeInterval = 30
+    /// A recording with no linked meeting that hears nothing for this long is
+    /// probably capturing the wrong source.
+    static let silentCaptureInterval: TimeInterval = 180
     static let defaultCaptureRestartDelays: [TimeInterval] = [1, 3, 10]
 
     struct CaptureProblem: Equatable {
-        enum Kind: Hashable { case writeFailed, microphoneStalled }
+        enum Kind: Hashable { case writeFailed, microphoneStalled, silent }
         let kind: Kind
         let message: String
     }
@@ -41,10 +44,15 @@ final class RecordingCoordinator: ObservableObject {
     private let captureRestartDelays: [TimeInterval]
     private var keepRecordingRequestedAt: Date?
     private var notifiedCaptureProblems: Set<CaptureProblem.Kind> = []
-    private var surfacedCaptureProblem: String?
+    private var currentCaptureProblem: CaptureProblem.Kind?
+    /// Dismissed by the user; shown again only if it clears and comes back.
+    private var dismissedCaptureProblem: CaptureProblem.Kind?
+    private var scannedRecordings: [RecordingRecord]?
     /// Serializes library scans, retention, and launch recovery off the main thread.
     private let libraryQueue = DispatchQueue(label: "meetscribe.library", qos: .utility)
     private var refreshGeneration = 0
+    private var folderWatcher: LibraryFolderWatcher?
+    private var menuObservers: [any NSObjectProtocol] = []
 
     static let hotKeySettingChanged = Notification.Name("meetscribe.hotKeySettingChanged")
     /// How often failed transcript agent runs are retried without the user asking.
@@ -168,6 +176,7 @@ final class RecordingCoordinator: ObservableObject {
                     }
                 }
             }
+            startLibraryAndMenuObservers()
             applyHotKeySetting()
             NotificationCenter.default.addObserver(forName: Self.hotKeySettingChanged,
                                                    object: nil, queue: .main) { [weak self] _ in
@@ -190,6 +199,36 @@ final class RecordingCoordinator: ObservableObject {
             RunLoop.main.add(retryTimer, forMode: .common)
             processingRetryTimer = retryTimer
         }
+    }
+
+    private func startLibraryAndMenuObservers() {
+        let watcher = LibraryFolderWatcher { [weak self] in self?.refreshRecent() }
+        watcher.watch(root: settings.outputFolder)
+        folderWatcher = watcher
+        let center = NotificationCenter.default
+        menuObservers = [
+            center.addObserver(
+                forName: Settings.outputFolderChanged, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.folderWatcher?.watch(root: self.settings.outputFolder)
+                    self.refreshRecent()
+                }
+            },
+            // Delivered synchronously on the main thread: the menu must be
+            // frozen before its next update.
+            center.addObserver(
+                forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.state.isMenuOpen = true }
+            },
+            center.addObserver(
+                forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.state.isMenuOpen = false }
+            },
+        ]
     }
 
     private func applyHotKeySetting() {
@@ -245,7 +284,9 @@ final class RecordingCoordinator: ObservableObject {
             state.silenceAutoStopDeadline = nil
             keepRecordingRequestedAt = nil
             notifiedCaptureProblems = []
-            surfacedCaptureProblem = nil
+            currentCaptureProblem = nil
+            dismissedCaptureProblem = nil
+            state.captureWarning = nil
             state.lastError = r.sourceWarning
             state.showPermissionHelp = false
             // .common mode: keep ticking while the menu is open (menu tracking pauses default-mode timers)
@@ -344,7 +385,8 @@ final class RecordingCoordinator: ObservableObject {
     static func captureProblem(
         health: CaptureHealth,
         recordingStart: Date,
-        now: Date
+        now: Date,
+        warnsWhenSilent: Bool = false
     ) -> CaptureProblem? {
         if let error = health.lastWriteError,
            let at = health.lastWriteErrorAt,
@@ -364,6 +406,17 @@ final class RecordingCoordinator: ObservableObject {
                     + "\(Int(captureStallInterval)) seconds. Check the input device; "
                     + "computer audio is still being recorded.")
         }
+        if warnsWhenSilent,
+           now.timeIntervalSince(health.lastSoundAt ?? recordingStart) >= silentCaptureInterval
+        {
+            return CaptureProblem(
+                kind: .silent,
+                message: "Recording problem: nothing heard for "
+                    + "\(Int(silentCaptureInterval / 60)) minutes. "
+                    + (health.capturesMicrophone
+                        ? "Check the microphone and that the meeting plays on this Mac."
+                        : "The microphone is off and this Mac is playing no audio."))
+        }
         return nil
     }
 
@@ -375,18 +428,17 @@ final class RecordingCoordinator: ObservableObject {
         guard let problem = Self.captureProblem(
             health: recorder.captureHealth,
             recordingStart: session.start,
-            now: now)
+            now: now,
+            // Meeting-linked recordings already warn and stop on silence.
+            warnsWhenSilent: session.sourceBundleID == nil)
         else {
-            if let surfaced = surfacedCaptureProblem, state.lastError == surfaced {
-                state.lastError = nil
-            }
-            surfacedCaptureProblem = nil
+            if state.captureWarning != nil { state.captureWarning = nil }
+            dismissedCaptureProblem = nil
             return
         }
-        if state.lastError != problem.message {
-            state.lastError = problem.message
-        }
-        surfacedCaptureProblem = problem.message
+        let warning = dismissedCaptureProblem == problem.kind ? nil : problem.message
+        if state.captureWarning != warning { state.captureWarning = warning }
+        currentCaptureProblem = problem.kind
         // One notification per kind per recording; the menu keeps showing it.
         if notifiedCaptureProblems.insert(problem.kind).inserted {
             notifier.notify(
@@ -395,6 +447,11 @@ final class RecordingCoordinator: ObservableObject {
                 category: "INFO",
                 userInfo: ["recording": session.basename])
         }
+    }
+
+    func dismissCaptureWarning() {
+        dismissedCaptureProblem = currentCaptureProblem
+        state.captureWarning = nil
     }
 
     func handleRecordingTimerTick(at now: Date) async {
@@ -449,6 +506,7 @@ final class RecordingCoordinator: ObservableObject {
         guard case .recording = state.phase, let r = recorder, let s = session else { return }
         state.phase = .stopping
         state.silenceAutoStopDeadline = nil
+        state.captureWarning = nil
         keepRecordingRequestedAt = nil
         elapsedTimer?.invalidate()
         elapsedTimer = nil
@@ -459,10 +517,6 @@ final class RecordingCoordinator: ObservableObject {
         do {
             try await r.stop()
             if let warning = r.sourceWarning { state.lastError = warning }
-            else if let surfaced = surfacedCaptureProblem, state.lastError == surfaced {
-                state.lastError = nil
-            }
-            surfacedCaptureProblem = nil
             // The combined file is only for playback; transcription reads the
             // separate tracks, so a mix failure must not block it.
             do {
@@ -748,10 +802,14 @@ final class RecordingCoordinator: ObservableObject {
                         recordings: recordings,
                         configuration: retention,
                         destinationConfiguration: destinations)
-                    return Array(recordings.prefix(5))
+                    return recordings
                 }
                 guard generation == self.refreshGeneration else { return }
-                self.state.recentRecordings = recordings
+                self.folderWatcher?.rearmIfNeeded()
+                guard recordings != self.scannedRecordings else { return }
+                self.scannedRecordings = recordings
+                self.state.recentRecordings = Array(recordings.prefix(5))
+                self.state.libraryRevision += 1
             } catch {
                 let recoveryError = "Could not recover recordings: \(error.localizedDescription)"
                 if let currentError = self.state.lastError,

@@ -134,7 +134,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         XCTAssertEqual(delays.values, [])
     }
 
-    func testRunUsesLocalTopicWhenAgentOmitsTopic() throws {
+    func testRunUsesSummaryTopicWhenAgentOmitsTopic() throws {
         let root = try temporaryDirectory("transcription-agent-missing-topic")
         defer { try? FileManager.default.removeItem(at: root) }
         let executable = root.appendingPathComponent("missing-topic-agent")
@@ -182,7 +182,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             encoding: .utf8)
         let manifest = try RecordingManifestStore.load(
             from: result.finalSession.manifestURL)
-        XCTAssertEqual(result.finalSession.basename, "2026-04-24-raw-words")
+        XCTAssertEqual(result.finalSession.basename, "2026-04-24-greeting")
         XCTAssertNil(result.processingWarning)
         XCTAssertTrue(markdown.contains("Raw words"))
         XCTAssertTrue(markdown.contains("## Summary"))
@@ -225,6 +225,31 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         XCTAssertNil(result.processingWarning)
         XCTAssertEqual(manifest.transcript?.processing?.phase, .succeeded)
         XCTAssertEqual(manifest.transcript?.processing?.attempts, 1)
+    }
+
+    func testRunNamesNoteFromSummaryWhenAgentOmitsTopic() throws {
+        let root = try temporaryDirectory("transcription-agent-summary-topic")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(
+            root: root,
+            start: Date(timeIntervalSince1970: 1_777_003_200),
+            appName: "zoom")
+        try session.createFolder()
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: agentConfiguration(),
+            trackTranscriber: RecordingTrackTranscriber { _, _ in
+                TranscriptionTracks(mic: [], system: [
+                    WhisperSegment(start: 0, end: 4, text: "Random chatter, random chatter again."),
+                ])
+            },
+            processorFactory: RecordingTranscriptProcessorFactory { _ in
+                TopiclessTestTranscriptProcessor(
+                    summary: "The rate card changed. The rate card ships in March.")
+            })
+
+        XCTAssertEqual(result.finalSession.basename, "2026-04-24-rate-card")
     }
 
     func testRunRetriesContractFailureOnceAndPersistsSuccess() throws {
@@ -506,7 +531,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         XCTAssertEqual(manifest.transcript?.processing?.attempts, 1)
     }
 
-    func testRetryProcessingWritesSafeTranscriptWithoutTopicToExistingNote() throws {
+    func testRetryProcessingWritesSafeTranscriptWithoutTopicNamedFromSummary() throws {
         let root = try temporaryDirectory("transcript-processing-retry-no-topic")
         defer { try? FileManager.default.removeItem(at: root) }
         let executable = root.appendingPathComponent("agent-without-topic")
@@ -566,9 +591,9 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             configuration: agentConfiguration(),
             processorFactory: testProcessorFactory(executable: executable))
 
-        let markdown = try String(contentsOf: session.noteURL, encoding: .utf8)
-        let manifest = try RecordingManifestStore.load(from: session.manifestURL)
-        XCTAssertEqual(result.finalSession.noteURL, session.noteURL)
+        let markdown = try String(contentsOf: result.finalSession.noteURL, encoding: .utf8)
+        let manifest = try RecordingManifestStore.load(from: result.finalSession.manifestURL)
+        XCTAssertEqual(result.finalSession.basename, "2026-04-24-raw-words")
         XCTAssertTrue(markdown.contains("## Summary"))
         XCTAssertTrue(markdown.contains("cleaned=true, processor=test-command"))
         XCTAssertEqual(result.processorID, "test-command")
@@ -916,6 +941,7 @@ private final class CapacityTestTranscriptProcessor: TranscriptProcessing, @unch
 
 private struct TopiclessTestTranscriptProcessor: TranscriptProcessing {
     let id = "topicless-test"
+    var summary = "No speech was detected."
 
     func process(
         _ markdown: String,
@@ -924,7 +950,7 @@ private struct TopiclessTestTranscriptProcessor: TranscriptProcessing {
         TranscriptProcessingResult(
             markdown: markdown.replacingOccurrences(
                 of: "## Transcript",
-                with: "## Summary\n\nNo speech was detected.\n\n## Transcript"),
+                with: "## Summary\n\n\(summary)\n\n## Transcript"),
             topicSlug: nil)
     }
 }

@@ -26,10 +26,19 @@ The project follows semantic versioning once public releases begin.
 - The production line-coverage gate increases to 75%
 - Remote destinations export Markdown only unless manifest, raw JSON, or audio are explicitly selected
 - Local audio and raw-transcript retention can be configured in Privacy settings
+- A finished transcript sends one notification with the note name instead of two
 - Recording notifications retain absolute note paths and meeting identity
 
 ### Fixed
 
+- Notes whose topic the agent omits are named from its summary instead of the most frequent words of the conversation (`let-say`, `last-week`), and agent topics longer than three words are shortened to their first meaningful words instead of discarded
+- A recording with no linked meeting that hears nothing for three minutes warns during the recording instead of ending as an empty transcript
+- The menu and the recordings browser refresh when notes are moved, renamed, or deleted outside the app, and when the output folder changes
+- Recording submenus no longer change while the menu is open, which tore down the open submenu when a transcription finished
+- A library refresh no longer moves the selection in the recordings browser or blanks an active search
+- Recording problems have their own dismissible menu warning, so they no longer replace or clear an unrelated failure
+- The combined `audio.m4a` is encoded at 64 kbps like its source tracks (about a quarter of the previous size) and replaces an existing file only after a complete encode
+- Subprocess timeouts find descendants through the kernel instead of `ps`, which restricted environments block
 - Failed transcript agent runs retry automatically at launch and hourly, up to
   five times per launch, and the stored error keeps the failing line instead of the
   agent's startup log

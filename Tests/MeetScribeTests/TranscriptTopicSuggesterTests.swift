@@ -28,6 +28,20 @@ final class TranscriptTopicSuggesterTests: XCTestCase {
             "analytics-operating")
     }
 
+    func testFrequentConversationFillerDoesNotBecomeTopic() {
+        XCTAssertEqual(
+            TranscriptTopicSuggester.slug(
+                "Let's say we wait. Let's say last week. Last week, let's say. "
+                    + "I don't know. The pricing tier and the pricing tier rules."),
+            "pricing-tier")
+    }
+
+    func testAcronymsCountButShortWordsDoNot() {
+        XCTAssertEqual(
+            TranscriptTopicSuggester.slug("We go to the AI roadmap. So the AI roadmap is up."),
+            "ai-roadmap")
+    }
+
     func testRepeatedSpanishFillerDoesNotBecomeTopic() {
         XCTAssertEqual(
             TranscriptTopicSuggester.slug(

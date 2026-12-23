@@ -192,18 +192,9 @@ final class RecordingBackgroundWorkController {
         }
         notifier.notify(
             title: "Transcript ready",
-            body: "Your transcript is ready.",
+            body: TranscriptDocument.title(from: result.finalSession.basename),
             category: "INFO",
             userInfo: ["notePath": finalNote.path])
-        if let processorID = result.processorID,
-           result.processingWarning == nil
-        {
-            notifier.notify(
-                title: "Transcript processed",
-                body: "Completed with \(processorID).",
-                category: "INFO",
-                userInfo: ["notePath": finalNote.path])
-        }
         if destinationConfiguration.hasEnabledDestination {
             publish(
                 session: result.finalSession,

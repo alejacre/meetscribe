@@ -11,6 +11,9 @@ struct CaptureHealth: Equatable, Sendable {
     var lastMicrophoneBufferAt: Date?
     /// Last microphone buffer loud enough to be speech.
     var lastMicrophoneActivityAt: Date?
+    /// Last audible computer buffer or speech-level microphone buffer; room
+    /// noise does not count. Starts at the time the capture stream started.
+    var lastSoundAt: Date?
     var lastWriteError: String?
     var lastWriteErrorAt: Date?
 }
@@ -189,6 +192,8 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
                 lastMeetingAudioActivityValue = lastMeetingAudioActivityValue ?? now
                 // Restart the microphone stall clock for the new stream.
                 healthValue.lastMicrophoneBufferAt = now
+                // An interruption is not silence.
+                healthValue.lastSoundAt = now
             }
         } catch {
             try? await stream.stopCapture()
@@ -262,6 +267,7 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
             && Self.isAudible(pcm, rmsThreshold: Self.speechRMSThreshold)
         stateLock.withLock {
             if audible { lastMeetingAudioActivityValue = now }
+            if audible || speaking { healthValue.lastSoundAt = now }
             if type == .microphone {
                 healthValue.lastMicrophoneBufferAt = now
                 if speaking { healthValue.lastMicrophoneActivityAt = now }
@@ -411,13 +417,108 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
             let duration = try await asset.load(.duration)
             try dstTrack.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: srcTrack, at: .zero)
         }
-        guard let export = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetAppleM4A)
-        else { throw NSError(domain: "MeetScribe", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot create export session"]) }
-        // export(to:) fails with "Cannot Save" if the destination already exists (e.g. a
-        // retry, or a reused asset dir); clear it first so the mix always writes cleanly.
-        try? FileManager.default.removeItem(at: session.mixURL)
-        try await export.export(to: session.mixURL, as: .m4a)
+        let partial = session.assetDir.appendingPathComponent("audio.partial.m4a")
+        try? FileManager.default.removeItem(at: partial)
+        do {
+            try await encodeMix(of: comp, to: partial)
+            // Atomic replace after a complete encode: a failed retry keeps the
+            // previous file.
+            guard rename(partial.path, session.mixURL.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: partial)
+            throw error
+        }
         try session.secureFile(session.mixURL)
+    }
+
+    /// Same bitrate as the source tracks. The system export preset writes about
+    /// 256 kbps, four times the size of a track with no gain for speech.
+    static let mixBitRate = 64_000
+
+    private static func encodeMix(of composition: AVComposition, to url: URL) async throws {
+        let tracks = try await composition.loadTracks(withMediaType: .audio)
+        guard !tracks.isEmpty else { throw MixError.noAudio }
+        let reader = try AVAssetReader(asset: composition)
+        let output = AVAssetReaderAudioMixOutput(
+            audioTracks: tracks,
+            audioSettings: [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 1,
+                AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false,
+            ])
+        reader.add(output)
+        let writer = try AVAssetWriter(outputURL: url, fileType: .m4a)
+        let input = AVAssetWriterInput(
+            mediaType: .audio,
+            outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderBitRateKey: mixBitRate,
+            ])
+        input.expectsMediaDataInRealTime = false
+        writer.add(input)
+        guard reader.startReading() else { throw reader.error ?? MixError.encodingFailed }
+        guard writer.startWriting() else { throw writer.error ?? MixError.encodingFailed }
+        writer.startSession(atSourceTime: .zero)
+
+        let pump = MixPump(output: output, input: input)
+        await withCheckedContinuation { continuation in
+            pump.run { continuation.resume() }
+        }
+        guard reader.status == .completed else {
+            writer.cancelWriting()
+            throw reader.error ?? writer.error ?? MixError.encodingFailed
+        }
+        await writer.finishWriting()
+        guard writer.status == .completed else {
+            throw writer.error ?? MixError.encodingFailed
+        }
+    }
+
+    enum MixError: Error, LocalizedError {
+        case noAudio
+        case encodingFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .noAudio: "The recording has no audio track to combine."
+            case .encodingFailed: "The combined audio could not be encoded."
+            }
+        }
+    }
+
+    /// Feeds the encoder on its own queue; AVFoundation calls back whenever the
+    /// writer can take more data.
+    private final class MixPump: @unchecked Sendable {
+        private let output: AVAssetReaderOutput
+        private let input: AVAssetWriterInput
+        private let queue = DispatchQueue(label: "meetscribe.mix", qos: .userInitiated)
+        private var finished = false
+
+        init(output: AVAssetReaderOutput, input: AVAssetWriterInput) {
+            self.output = output
+            self.input = input
+        }
+
+        func run(completion: @escaping @Sendable () -> Void) {
+            input.requestMediaDataWhenReady(on: queue) { [self] in
+                guard !finished else { return }
+                while input.isReadyForMoreMediaData {
+                    if let buffer = output.copyNextSampleBuffer(), input.append(buffer) { continue }
+                    finished = true
+                    input.markAsFinished()
+                    completion()
+                    return
+                }
+            }
+        }
     }
 }
 

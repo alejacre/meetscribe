@@ -65,6 +65,7 @@ enum TranscriptProcessorSupport {
     static let minimumGlobalTokenRetentionPercent = 85
     static let minimumTurnTokenRetentionPercent = 50
     static let shortTurnTokenLimit = 6
+    static let maximumTopicWords = 3
     static let minimumShortTurnTokenOverlap = 2
 
     static let defaultPrompt = """
@@ -101,10 +102,13 @@ enum TranscriptProcessorSupport {
         lines.removeFirst()
         let body = lines.joined(separator: "\n").trimmingCharacters(in: .newlines) + "\n"
         let words = slug.split(separator: "-", omittingEmptySubsequences: true)
-        guard !slug.isEmpty, (1...3).contains(words.count), slug.utf8.count <= 64 else {
-            return (nil, body)
-        }
-        return (String(slug), body)
+        // Shorten a longer topic to its first meaningful words.
+        let kept = words.count <= maximumTopicWords
+            ? words
+            : words.filter { !TranscriptTopicSuggester.isFiller(String($0)) }
+        let topic = kept.prefix(maximumTopicWords).joined(separator: "-")
+        guard !topic.isEmpty, topic.utf8.count <= 64 else { return (nil, body) }
+        return (topic, body)
     }
 
     static func structurallyValid(original: String, processed: String) -> Bool {

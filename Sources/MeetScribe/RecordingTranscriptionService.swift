@@ -179,7 +179,9 @@ enum RecordingTranscriptionService {
                 startingAttempts: 0,
                 retryController: retryController)
             finalMarkdown = outcome.markdown
-            topicSlug = outcome.topicSlug ?? topicSlug
+            topicSlug = outcome.topicSlug
+                ?? summaryTopic(in: outcome.markdown, spokenTopic: topicSlug)
+                ?? topicSlug
             processorID = outcome.processorID
             processingMetadata = outcome.metadata
             processingWarning = outcome.warning
@@ -280,7 +282,13 @@ enum RecordingTranscriptionService {
         var processingWarning = outcome.warning
         if outcome.processorID != nil {
             do {
-                if let topicSlug = outcome.topicSlug {
+                let topicSlug = outcome.topicSlug ?? summaryTopic(
+                    in: outcome.markdown,
+                    spokenTopic: TranscriptTopicSuggester.slug(
+                        TranscriptDocument.parse(
+                            markdown, filename: session.basename).turns
+                            .map(\.text).joined(separator: " ")))
+                if let topicSlug {
                     finalNote = try finalizer.move(session, topicSlug)
                 }
                 try outcome.markdown.write(
@@ -315,6 +323,15 @@ enum RecordingTranscriptionService {
             finalSession: finalSession,
             processingWarning: processingWarning,
             processorID: finalProcessorID)
+    }
+
+    /// Name for a note whose agent omitted the topic. The summary names the
+    /// subject better than word counts over the whole conversation, but when
+    /// nothing was said it only describes the silence.
+    private static func summaryTopic(in markdown: String, spokenTopic: String?) -> String? {
+        guard spokenTopic != nil else { return nil }
+        return TranscriptFormatter.extractSummary(markdown)
+            .flatMap { TranscriptTopicSuggester.slug($0) }
     }
 
     private static func process(

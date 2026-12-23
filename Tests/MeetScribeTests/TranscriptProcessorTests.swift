@@ -104,11 +104,11 @@ final class TranscriptProcessorTests: XCTestCase {
     func testInvalidTopicIsDiscardedWithoutRejectingSafeBody() {
         let output = processedTranscript().replacingOccurrences(
             of: "<!-- topic: planning -->",
-            with: "<!-- topic: one-two-three-four -->")
+            with: "<!-- topic: pricing-tier-launch-review -->")
 
         let (topic, body) = TranscriptProcessorSupport.extractTopic(output)
 
-        XCTAssertNil(topic)
+        XCTAssertEqual(topic, "pricing-tier-launch")
         XCTAssertTrue(TranscriptProcessorSupport.structurallyValid(
             original: originalTranscript(),
             processed: body))

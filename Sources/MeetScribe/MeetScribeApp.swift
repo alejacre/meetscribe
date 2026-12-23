@@ -90,6 +90,11 @@ struct MeetScribeApp: App {
                 Text(state.publishingCount == 1 ? "Publishing 1 recording…"
                                                 : "Publishing \(state.publishingCount) recordings…")
             }
+            if let warning = state.captureWarning {
+                Divider()
+                Text("Warning: \(warning)").font(.caption)
+                Button("Dismiss recording warning") { coordinator.dismissCaptureWarning() }
+            }
             if let err = state.lastError {
                 Divider()
                 Text("Warning: \(err)").font(.caption)
@@ -103,10 +108,10 @@ struct MeetScribeApp: App {
                     }
                 }
             }
-            if state.phase == .idle, !state.pendingMeetingPrompts.isEmpty {
+            if !state.menuMeetingPrompts.isEmpty {
                 Divider()
                 Menu("Detected meetings") {
-                    ForEach(state.pendingMeetingPrompts) { meeting in
+                    ForEach(state.menuMeetingPrompts) { meeting in
                         Menu("Record \(meeting.appName.capitalized)") {
                             ForEach(RecordingAudioMode.allCases) { mode in
                                 Button(mode.displayName) {
@@ -123,47 +128,69 @@ struct MeetScribeApp: App {
                 }
             }
             Divider()
-            if !state.recentRecordings.isEmpty {
+            if !state.menuRecordings.isEmpty {
                 Menu("Recent recordings") {
-                    ForEach(state.recentRecordings) { record in
+                    ForEach(state.menuRecordings) { record in
                         let session = RecordingSession(existingNote: record.noteURL)
                         Menu(record.basename) {
                             Button("Open transcript") {
-                                state.recordingBrowserSelection = record.noteURL
-                                openRecordingBrowser()
+                                withCurrent(record) {
+                                    state.recordingBrowserSelection = $0.noteURL
+                                    openRecordingBrowser()
+                                }
                             }
                                 .disabled(!record.hasTranscript)
-                            Button("Copy summary") { copySummary(session) }
+                            Button("Copy summary") {
+                                withCurrent(record) {
+                                    copySummary(RecordingSession(existingNote: $0.noteURL))
+                                }
+                            }
                                 .disabled(!record.hasTranscript)
                             if !record.hasTranscript {
                                 Button("Retry transcription") {
-                                    coordinator.retryTranscription(note: record.noteURL)
+                                    withCurrent(record) {
+                                        guard !$0.hasTranscript else { return }
+                                        coordinator.retryTranscription(note: $0.noteURL)
+                                    }
                                 }
                             }
                             if record.needsTranscriptProcessing,
                                Settings().agentConfiguration.provider != .disabled
                             {
                                 Button("Retry transcript agent") {
-                                    coordinator.retryTranscriptProcessing(
-                                        note: record.noteURL)
+                                    withCurrent(record) {
+                                        guard $0.needsTranscriptProcessing else { return }
+                                        coordinator.retryTranscriptProcessing(note: $0.noteURL)
+                                    }
                                 }
                             }
                             if record.hasTranscript,
                                Settings().destinationConfiguration.hasEnabledDestination
                             {
                                 Button(record.hasPublicationFailure ? "Retry failed exports" : "Publish again") {
-                                    coordinator.retryPublication(note: record.noteURL)
+                                    withCurrent(record) {
+                                        coordinator.retryPublication(note: $0.noteURL)
+                                    }
                                 }
                             }
-                            Button("Play audio") { NSWorkspace.shared.open(session.mixURL) }
+                            Button("Play audio") {
+                                withCurrent(record) {
+                                    NSWorkspace.shared.open(
+                                        RecordingSession(existingNote: $0.noteURL).mixURL)
+                                }
+                            }
                                 .disabled(!FileManager.default.fileExists(atPath: session.mixURL.path))
                             Button("Show in Finder") {
-                                NSWorkspace.shared.activateFileViewerSelecting([
-                                    record.hasTranscript ? record.noteURL : record.assetDir
-                                ])
+                                withCurrent(record) {
+                                    NSWorkspace.shared.activateFileViewerSelecting([
+                                        $0.hasTranscript ? $0.noteURL : $0.assetDir
+                                    ])
+                                }
                             }
                             Divider()
-                            Button("Move recording to Trash") { coordinator.moveToTrash(record) }
+                            Button("Move recording to Trash") {
+                                withCurrent(record) { coordinator.moveToTrash($0) }
+                            }
                         }
                     }
                 }
@@ -216,6 +243,14 @@ struct MeetScribeApp: App {
         state.transcribingCount > 0 || state.publishingCount > 0
             ? "Quit (will wait for background work)"
             : "Quit MeetScribe"
+    }
+
+    private func withCurrent(_ record: RecordingRecord, _ action: (RecordingRecord) -> Void) {
+        guard let current = state.currentRecording(record) else {
+            coordinator.refreshRecent()
+            return
+        }
+        action(current)
     }
 
     private func copySummary(_ rec: RecordingSession) {

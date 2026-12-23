@@ -64,6 +64,10 @@ Topic-based renames write a private move journal before changing either the note
 or its asset directory. Library refresh completes or rolls back an interrupted
 rename before exposing recordings.
 
+`LibraryFolderWatcher` observes the output folder and `.assets`, so changes made
+outside the app refresh the menu and the recordings browser. The menu's
+submenus are fed from a copy in `AppState` that is frozen while a menu is open.
+
 Transcript search uses an actor-isolated incremental index. It refreshes only
 Markdown files whose size or modification date changed, removes deleted notes,
 and performs matching away from the main actor with cancellation between lines.
@@ -71,7 +75,8 @@ and performs matching away from the main actor with cancellation between lines.
 ### Transcript Agent
 
 `TranscriptProcessing` accepts Markdown and returns processed Markdown plus a
-required, bounded topic slug. Kiro CLI is the only supported transcript processor;
+bounded topic slug. If the agent omits the topic, the note is named from its
+summary. Kiro CLI is the only supported transcript processor;
 its output is validated for structure, turn identity, and bounded source-token
 preservation.
 

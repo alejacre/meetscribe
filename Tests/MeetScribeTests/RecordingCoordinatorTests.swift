@@ -798,20 +798,43 @@ final class RecordingCoordinatorTests: XCTestCase {
         recorder.captureHealth.capturesMicrophone = true
         recorder.captureHealth.lastMicrophoneBufferAt = start
         await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(10))
-        XCTAssertNil(state.lastError)
+        XCTAssertNil(state.captureWarning)
 
         await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(31))
-        XCTAssertTrue(state.lastError?.contains("no microphone audio") == true)
+        XCTAssertTrue(state.captureWarning?.contains("no microphone audio") == true)
 
         recorder.captureHealth.lastMicrophoneBufferAt = start.addingTimeInterval(32)
         await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(33))
-        XCTAssertNil(state.lastError)
+        XCTAssertNil(state.captureWarning)
 
         recorder.captureHealth.lastWriteError = "disk full"
         recorder.captureHealth.lastWriteErrorAt = start.addingTimeInterval(34)
         await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(35))
-        XCTAssertTrue(state.lastError?.contains("disk full") == true)
+        XCTAssertTrue(state.captureWarning?.contains("disk full") == true)
+
+        // Dismissed until it clears, and never touching another failure.
+        state.lastError = "Transcription failed: earlier recording"
+        coordinator.dismissCaptureWarning()
+        XCTAssertNil(state.captureWarning)
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(36))
+        XCTAssertNil(state.captureWarning)
+        XCTAssertEqual(state.lastError, "Transcription failed: earlier recording")
+        // Another problem shows, then goes away while the dismissed one stays.
+        recorder.captureHealth.lastWriteErrorAt = nil
+        recorder.captureHealth.lastMicrophoneBufferAt = start
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(36))
+        XCTAssertTrue(state.captureWarning?.contains("no microphone audio") == true)
+        recorder.captureHealth.lastWriteErrorAt = start.addingTimeInterval(34)
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(36))
+        XCTAssertNil(state.captureWarning)
+        recorder.captureHealth.lastWriteErrorAt = nil
+        recorder.captureHealth.lastMicrophoneBufferAt = start.addingTimeInterval(36)
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(37))
+        recorder.captureHealth.lastWriteErrorAt = start.addingTimeInterval(38)
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(38))
+        XCTAssertTrue(state.captureWarning?.contains("disk full") == true)
         await coordinator.stopRecording()
+        XCTAssertNil(state.captureWarning)
     }
 
     func testCaptureProblemDetection() {

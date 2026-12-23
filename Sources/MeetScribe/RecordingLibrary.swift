@@ -1,11 +1,17 @@
 import Foundation
 
 struct RecordingRecord: Identifiable, Equatable, Sendable {
+    /// Stored because standardizing a path depends on whether it still exists.
+    let id: String
     let noteURL: URL
     let assetDir: URL
     let modifiedAt: Date
     let manifest: RecordingManifest?
     let manifestError: String?
+    /// Read once per scan, so a listed recording does not change under an open menu.
+    let hasTranscript: Bool
+    /// Lets a scan notice an edited note whose recording folder did not change.
+    let noteModifiedAt: Date?
 
     init(
         noteURL: URL,
@@ -14,16 +20,18 @@ struct RecordingRecord: Identifiable, Equatable, Sendable {
         manifest: RecordingManifest?,
         manifestError: String? = nil
     ) {
+        id = assetDir.standardizedFileURL.path
         self.noteURL = noteURL
         self.assetDir = assetDir
         self.modifiedAt = modifiedAt
         self.manifest = manifest
         self.manifestError = manifestError
+        hasTranscript = FileManager.default.fileExists(atPath: noteURL.path)
+        noteModifiedAt = try? FileManager.default
+            .attributesOfItem(atPath: noteURL.path)[.modificationDate] as? Date
     }
 
-    var id: String { assetDir.standardizedFileURL.path }
     var basename: String { assetDir.lastPathComponent }
-    var hasTranscript: Bool { FileManager.default.fileExists(atPath: noteURL.path) }
     var needsTranscriptProcessing: Bool {
         hasTranscript && manifest?.transcript?.processorID == nil
     }

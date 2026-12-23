@@ -6,7 +6,10 @@ final class RecordingsViewModel: ObservableObject {
     private(set) var root: URL
     @Published var recordings: [RecordingRecord] = []
     @Published var documents: [String: TranscriptDocument] = [:]
-    @Published var selectedID: String?
+    @Published var selectedID: String? {
+        // Picking another note, during a load too, wins over an older request.
+        didSet { if selectedID != oldValue { pendingSelection = nil } }
+    }
     @Published var query = "" {
         didSet { scheduleSearch() }
     }
@@ -17,6 +20,8 @@ final class RecordingsViewModel: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var matchingRecordingIDs: Set<String>?
+    /// Requested note whose load has not finished; survives a newer refresh.
+    private var pendingSelection: URL?
 
     init(root: URL) {
         self.root = root.standardizedFileURL
@@ -36,15 +41,14 @@ final class RecordingsViewModel: ObservableObject {
     func reload(root newRoot: URL? = nil, selecting noteURL: URL? = nil) {
         loadTask?.cancel()
         searchTask?.cancel()
-        if let newRoot {
+        if let newRoot, newRoot.standardizedFileURL != root {
             root = newRoot.standardizedFileURL
+            matchingRecordingIDs = nil
         }
         isLoading = true
-        isSearching = false
-        matchingRecordingIDs = nil
         error = nil
         let root = root
-        let previousSelection = selectedID
+        if let noteURL { pendingSelection = noteURL }
         loadTask = Task {
             let result = await Task.detached(priority: .userInitiated) {
                 () -> Result<([RecordingRecord], [String: TranscriptDocument]), Error> in
@@ -67,25 +71,29 @@ final class RecordingsViewModel: ObservableObject {
             guard !Task.isCancelled else { return }
             switch result {
             case .success(let loaded):
+                let selectedManifestID = selectedRecording?.manifest?.id
                 recordings = loaded.0
                 documents = loaded.1
-                let requestedID = noteURL.flatMap { requested in
+                let requestedID = pendingSelection.flatMap { requested in
                     loaded.0.first { $0.noteURL.standardizedFileURL == requested.standardizedFileURL }?.id
                 }
                 if let requestedID {
                     selectedID = requestedID
-                } else if let previousSelection,
-                          loaded.0.contains(where: { $0.id == previousSelection })
-                {
-                    selectedID = previousSelection
-                } else {
-                    selectedID = loaded.0.first?.id
+                } else if !loaded.0.contains(where: { $0.id == selectedID }) {
+                    // A finished transcription renames its recording.
+                    let renamed = selectedManifestID.flatMap { id in
+                        loaded.0.first { $0.manifest?.id == id }
+                    }
+                    selectedID = (renamed ?? loaded.0.first)?.id
                 }
-                scheduleSearch()
+                pendingSelection = nil
+                scheduleSearch(keepingResults: true)
             case .failure(let loadError):
                 recordings = []
                 documents = [:]
                 selectedID = nil
+                pendingSelection = nil
+                isSearching = false
                 error = loadError.localizedDescription
             }
             isLoading = false
@@ -98,12 +106,14 @@ final class RecordingsViewModel: ObservableObject {
             $0.noteURL.standardizedFileURL == noteURL.standardizedFileURL
         }) {
             selectedID = match.id
+            pendingSelection = nil
         } else {
             reload(selecting: noteURL)
         }
     }
 
-    private func scheduleSearch() {
+    /// A refresh keeps showing the current results until the new ones are ready.
+    private func scheduleSearch(keepingResults: Bool = false) {
         searchTask?.cancel()
         let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else {
@@ -112,8 +122,10 @@ final class RecordingsViewModel: ObservableObject {
             return
         }
 
-        matchingRecordingIDs = nil
-        isSearching = true
+        if !keepingResults || matchingRecordingIDs == nil {
+            matchingRecordingIDs = nil
+            isSearching = true
+        }
         let root = root
         searchTask = Task {
             do {
@@ -172,22 +184,26 @@ struct RecordingsView: View {
         .frame(minWidth: 900, minHeight: 600)
         .task {
             reload(selecting: state.recordingBrowserSelection)
+            state.recordingBrowserSelection = nil
             focusSearchIfRequested()
         }
         .onChange(of: state.recordingBrowserSelection) { _, selection in
+            guard let selection else { return }
             model.select(noteURL: selection)
+            // Consumed, so asking for the same note again works.
+            state.recordingBrowserSelection = nil
         }
         .onChange(of: state.recordingBrowserSearchRequested) { _, requested in
             if requested {
                 focusSearchIfRequested()
             }
         }
-        .onChange(of: state.recentRecordings) { _, _ in
-            reload(selecting: state.recordingBrowserSelection)
+        .onChange(of: state.libraryRevision) { _, _ in
+            reload(selecting: nil)
         }
         .onReceive(NotificationCenter.default.publisher(for: Settings.outputFolderChanged)) { _ in
             guard rootOverride == nil else { return }
-            reload(selecting: state.recordingBrowserSelection)
+            reload(selecting: nil)
         }
         .toolbar {
             ToolbarItemGroup {

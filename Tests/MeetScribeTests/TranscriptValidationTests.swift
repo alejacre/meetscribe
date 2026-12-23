@@ -13,8 +13,13 @@ final class TranscriptValidationTests: XCTestCase {
         XCTAssertEqual(
             TranscriptProcessorSupport.extractTopic("<!-- topic: Q3 Budget! Review -->\nbody").0,
             "q3-budget-review")
+        XCTAssertEqual(
+            TranscriptProcessorSupport.extractTopic(
+                "<!-- topic: review-of-the-q3-budget-forecast -->\nbody").0,
+            "review-q3-budget")
         XCTAssertNil(TranscriptProcessorSupport.extractTopic(
-            "<!-- topic: one-two-three-four -->\nbody").0)
+            "<!-- topic: this-is-about-that -->\nbody").0)
+        XCTAssertNil(TranscriptProcessorSupport.extractTopic("<!-- topic: -- -->\nbody").0)
         XCTAssertNil(TranscriptProcessorSupport.extractTopic(
             "<!-- topic: \(String(repeating: "a", count: 65)) -->\nbody").0)
     }

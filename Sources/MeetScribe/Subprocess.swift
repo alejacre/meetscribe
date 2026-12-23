@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 enum SubprocessError: Error, LocalizedError {
@@ -120,36 +121,30 @@ enum Subprocess {
     }
 
     private static func descendantProcessIDs(of root: pid_t) -> [pid_t] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-axo", "pid=,ppid="]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return [] }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return [] }
-        let output = String(
-            data: pipe.fileHandleForReading.readDataToEndOfFile(),
-            encoding: .utf8) ?? ""
-        var children: [pid_t: [pid_t]] = [:]
-        for line in output.split(separator: "\n") {
-            let columns = line.split(whereSeparator: \.isWhitespace)
-            guard columns.count == 2,
-                  let pid = pid_t(columns[0]),
-                  let parent = pid_t(columns[1])
-            else {
-                continue
-            }
-            children[parent, default: []].append(pid)
-        }
         var result: [pid_t] = []
-        var pending = children[root] ?? []
+        var pending = childProcessIDs(of: root)
         while let pid = pending.popLast() {
+            guard !result.contains(pid) else { continue }
             result.append(pid)
-            pending.append(contentsOf: children[pid] ?? [])
+            pending.append(contentsOf: childProcessIDs(of: pid))
         }
         return result
+    }
+
+    /// Asks the kernel instead of running `ps`, which costs a process launch per
+    /// call and is not available in restricted environments.
+    private static func childProcessIDs(of parent: pid_t) -> [pid_t] {
+        var capacity = 64
+        while true {
+            var buffer = [pid_t](repeating: 0, count: capacity)
+            let count = Int(proc_listchildpids(
+                parent,
+                &buffer,
+                Int32(capacity * MemoryLayout<pid_t>.stride)))
+            guard count > 0 else { return [] }
+            if count < capacity { return buffer.prefix(count).filter { $0 > 0 } }
+            capacity *= 2
+        }
     }
 
     @discardableResult

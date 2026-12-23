@@ -207,6 +207,88 @@ final class AudioRecorderTests: XCTestCase {
         try await assertMixCreatesPrivateAudio(using: \.systemURL)
     }
 
+    func testMixKeepsBothTracksAtSpeechBitrateAndReplacesOldFile() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meetscribe-audio-mix-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(root: root, start: Date(), appName: nil)
+        try session.createFolder()
+        // Tones in different halves, so the mix has sound throughout only when
+        // both tracks made it in.
+        try writeToneM4A(to: session.micURL, seconds: 10, audible: 0..<5)
+        try writeToneM4A(to: session.systemURL, seconds: 10, audible: 5..<10)
+        try Data("old".utf8).write(to: session.mixURL)
+
+        try await AudioRecorder.mix(session: session)
+
+        let mix = try AVAudioFile(forReading: session.mixURL)
+        XCTAssertEqual(Double(mix.length) / mix.processingFormat.sampleRate, 10, accuracy: 0.2)
+        for second in [2.0, 7.0] {
+            mix.framePosition = AVAudioFramePosition(second * mix.processingFormat.sampleRate)
+            let buffer = try XCTUnwrap(
+                AVAudioPCMBuffer(pcmFormat: mix.processingFormat, frameCapacity: 4_800))
+            try mix.read(into: buffer, frameCount: 4_800)
+            XCTAssertTrue(AudioRecorder.isAudible(buffer), "silent at \(second) s")
+        }
+        let size = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: session.mixURL.path)[.size] as? NSNumber)
+        XCTAssertLessThan(size.intValue * 8 / 10, 96_000)
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: session.assetDir.path)
+                .filter { $0.contains("partial") },
+            [])
+    }
+
+    func testMixWithoutTracksFailsAndKeepsPreviousFile() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meetscribe-audio-mix-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(root: root, start: Date(), appName: nil)
+        try session.createFolder()
+        try Data("old".utf8).write(to: session.mixURL)
+
+        do {
+            try await AudioRecorder.mix(session: session)
+            XCTFail("expected an error")
+        } catch {
+            XCTAssertTrue(error is AudioRecorder.MixError, "\(error)")
+        }
+
+        XCTAssertEqual(try Data(contentsOf: session.mixURL), Data("old".utf8))
+    }
+
+    private func writeToneM4A(
+        to url: URL,
+        seconds: Int,
+        audible: Range<Int>
+    ) throws {
+        let rate = 48_000
+        let format = try XCTUnwrap(
+            AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1))
+        let file = try AVAudioFile(
+            forWriting: url,
+            settings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: rate,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderBitRateKey: 64_000,
+            ],
+            commonFormat: format.commonFormat,
+            interleaved: format.isInterleaved)
+        let buffer = try XCTUnwrap(
+            AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(rate)))
+        buffer.frameLength = buffer.frameCapacity
+        let samples = try XCTUnwrap(buffer.floatChannelData?.pointee)
+        for second in 0..<seconds {
+            for index in 0..<rate {
+                samples[index] = audible.contains(second)
+                    ? 0.3 * sin(2 * .pi * 440 * Float(index) / Float(rate))
+                    : 0
+            }
+            try file.write(from: buffer)
+        }
+    }
+
     private func assertMixCreatesPrivateAudio(
         using track: KeyPath<RecordingSession, URL>
     ) async throws {
