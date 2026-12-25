@@ -35,7 +35,16 @@ CoreAudio meeting detection / manual action
 
 `MeetingDetector` reports a set of active applications. `MeetingRule` maps a bundle identifier to a display name, stable output label, and `ignore`, `ask`, or `automatic` policy.
 
-Notification actions carry the meeting bundle identifier so simultaneous prompts cannot select the wrong application. Manual and hotkey recordings target the single detected non-ignored meeting when unambiguous; otherwise they capture all system audio. Meeting-linked recordings stop when detection ends or after five minutes without meeting audio from either the computer or the microphone; a "Still recording?" notification with a Keep recording action is sent one minute earlier.
+Every detected meeting follows its own rule, also while another one is being
+recorded or closed. Each recording has its own capture stream and folder, so two
+overlapping meetings are two recordings. A stream captures only its application;
+the microphone goes to both. If macOS refuses the second stream, the meeting
+waits, the user is told by name, and it starts as soon as the first capture ends.
+A meeting that ends while waiting is reported as not recorded. Two meetings in
+the same application are one recording, because CoreAudio reports the
+application, not the call. The hotkey stops everything; the menu stops one.
+
+Notification actions carry the meeting bundle identifier so simultaneous prompts cannot select the wrong application. Manual and hotkey recordings target the single detected non-ignored meeting when unambiguous; otherwise they capture all system audio. Meeting-linked recordings stop when detection ends or after five minutes without meeting audio from either the computer or the microphone; a "Still recording?" notification with a Keep recording action is sent one minute earlier. A meeting that is still on after its recording stopped on its own is offered again.
 
 ### Local Workspace
 
@@ -53,11 +62,13 @@ presentation timestamps, are filled with silence. Stopping converts the CAF
 files to `mic.m4a`/`system.m4a`; the combined `audio.m4a` is best-effort and
 never blocks transcription. If the capture stream dies, the coordinator
 restarts it a bounded number of times into the same files before finalizing.
+Buffers from an input with another format are converted to the format of the file.
 
 `RecordingRecovery` runs at launch: manifests left in `recording`,
 `transcribing`, or untranscribed `recorded` are finalized and queued for
 transcription when any track is readable, otherwise marked `failed` with a
-reason. Recovery never deletes audio. `applicationShouldTerminate` finalizes an
+reason. One in `transcribing` that already has its note is completed without
+running Whisper again. Recordings started by the running process are never touched. Recovery never deletes audio. `applicationShouldTerminate` finalizes an
 active recording before logout, restart, or an installer quits the app.
 
 Topic-based renames write a private move journal before changing either the note

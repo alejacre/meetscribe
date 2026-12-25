@@ -27,6 +27,7 @@ The project follows semantic versioning once public releases begin.
 
 - Recordings show a readable title, start time, and short duration instead of the file name
 - MLX Whisper installs into MeetScribe-managed directories
+- CI runs on Intel macOS machines, which are not scarce, and every step has a deadline
 - CI test execution has an explicit process-tree watchdog
 - The production line-coverage gate increases to 75%
 - Remote destinations export Markdown only unless manifest, raw JSON, or audio are explicitly selected
@@ -36,6 +37,19 @@ The project follows semantic versioning once public releases begin.
 
 ### Fixed
 
+- A meeting that starts while another is being recorded or closed is recorded too, by its own rule, or reported by name when it cannot be
+- A meeting whose recording stopped on its own (silence, interrupted capture) is offered again while it is still on
+- Stopping while the capture restarts no longer leaves a stream on or announces the finished recording as resumed
+- An error while stopping the stream no longer leaves saved audio without a transcript
+- A failed write after the note is renamed no longer transcribes the recording twice
+- Changing the microphone during a recording keeps the speed of the audio
+- Time asleep no longer counts as silence of the meeting
+- Launch recovery never touches a recording that has just started, and one broken recording does not stop the others
+- Source tracks are kept when the combined audio could not be created
+- A recording without audio is reported instead of producing an empty transcript
+- Whisper runs offline, and long meetings are no longer cut by a fixed 30-minute limit
+- The menu bar icon shows a pending warning, for when notifications are off
+- The installer never replaces the application while it is still running
 - Git exports run one at a time and accept accented file names left by a failed commit
 - A processing agent that never reads its input now hits the timeout instead of blocking the queue
 - One audio file that cannot be deleted no longer stops the recordings list from updating
