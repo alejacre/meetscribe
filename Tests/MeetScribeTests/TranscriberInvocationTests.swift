@@ -32,6 +32,54 @@ final class TranscriberInvocationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("system.json").path))
     }
 
+    func testWhisperRunsOffline() throws {
+        let root = try temporaryDirectory("offline")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let log = root.appendingPathComponent("calls.log")
+        let executable = root.appendingPathComponent("fake-whisper")
+        try """
+        #!/bin/sh
+        echo "$HF_HUB_OFFLINE" > "\(log.path)"
+        echo '{"language":"en","segments":[]}' > "\(root.path)/mic.json"
+        """.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: executable.path)
+        let mic = root.appendingPathComponent("mic.m4a")
+        try Data().write(to: mic)
+
+        _ = try Transcriber(
+            mlxWhisperPath: executable.path, model: "test/model", modelResolver: { _ in "model" })
+            .transcribe(mic: mic, system: root.appendingPathComponent("system.m4a"))
+
+        XCTAssertEqual(try String(contentsOf: log, encoding: .utf8), "1\n")
+    }
+
+    func testTimeLimitGrowsWithLongRecordings() throws {
+        let root = try temporaryDirectory("time-limit")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("long.caf")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1))
+        let hour = AVAudioFrameCount(8_000 * 3_600)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: hour))
+        buffer.frameLength = hour
+        var file: AVAudioFile? = try AVAudioFile(forWriting: url, settings: format.settings)
+        try file?.write(from: buffer)
+        file = nil
+
+        XCTAssertEqual(Transcriber.timeout(for: url), 3_600, accuracy: 1)
+        XCTAssertEqual(Transcriber.timeout(for: root.appendingPathComponent("missing.caf")), 1_800)
+    }
+
+    func testRecordingWithoutAnyTrackFailsInsteadOfProducingAnEmptyTranscript() throws {
+        let root = try temporaryDirectory("no-audio")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transcriber = Transcriber(mlxWhisperPath: "/unused", model: "test/model")
+
+        XCTAssertThrowsError(try transcriber.transcribe(
+            mic: root.appendingPathComponent("mic.m4a"),
+            system: root.appendingPathComponent("system.m4a")))
+    }
+
     func testRetriesUnsupportedMicLanguageUsingValidSystemLanguage() throws {
         let root = try temporaryDirectory("language-retry")
         defer { try? FileManager.default.removeItem(at: root) }

@@ -33,6 +33,8 @@ struct Transcriber {
     /// 0.4.3 overwrites the first file's JSON with the last file's output (verified),
     /// which silently destroys the per-track Me/Them attribution.
     func transcribe(mic: URL, system: URL) throws -> TranscriptionTracks {
+        guard [mic, system].contains(where: { FileManager.default.fileExists(atPath: $0.path) })
+        else { throw TranscriberError.noAudio }
         var micResult = try transcribe(mic, language: nil)
         var systemResult = try transcribe(system, language: nil)
 
@@ -83,10 +85,25 @@ struct Transcriber {
         if let language {
             arguments += ["--language", language]
         }
-        try Subprocess.run(mlxWhisperPath, arguments)
+        // The model is a local folder: nothing here needs the network.
+        var environment = ProcessInfo.processInfo.environment
+        environment["HF_HUB_OFFLINE"] = "1"
+        environment["HF_HUB_DISABLE_TELEMETRY"] = "1"
+        try Subprocess.run(
+            mlxWhisperPath,
+            arguments,
+            timeout: Self.timeout(for: audio),
+            environment: environment)
         let jsonURL = dir.appendingPathComponent(name + ".json")
         defer { try? FileManager.default.removeItem(at: jsonURL) }
         return try Self.parseTranscript(Data(contentsOf: jsonURL))
+    }
+
+    /// At least half an hour, and never less than the track lasts: a fixed limit
+    /// would fail the same long meeting on every retry.
+    static func timeout(for audio: URL) -> TimeInterval {
+        guard let file = try? AVAudioFile(forReading: audio) else { return 1800 }
+        return max(1800, Double(file.length) / file.processingFormat.sampleRate)
     }
 
     /// Avoids an mlx-whisper 0.4.3 pathological case where a long, all-silent
@@ -259,11 +276,14 @@ struct Transcriber {
 
     enum TranscriberError: Error, LocalizedError {
         case modelNotCached(String)
+        case noAudio
 
         var errorDescription: String? {
             switch self {
             case .modelNotCached(let model):
                 "The locked model \(model) is not fully downloaded. Run Setup Assistant."
+            case .noAudio:
+                "The recording has no audio to transcribe."
             }
         }
     }
