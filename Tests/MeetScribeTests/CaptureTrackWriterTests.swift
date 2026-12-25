@@ -164,6 +164,24 @@ final class CaptureTrackWriterTests: XCTestCase {
         XCTAssertFalse(CaptureTrackWriter.isReadableAudio(session.micCaptureURL))
     }
 
+    func testBuffersFromAnotherMicrophoneKeepTheirSpeed() throws {
+        let root = try temporaryDirectory("track-format")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = CaptureTrackWriter(url: root.appendingPathComponent("mic.caf"))
+        try writer.append(try buffer(seconds: 1), presentationTime: 0, arrivalOffset: 0)
+        let headset = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 2))
+        for index in 0..<10 {
+            let chunk = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: headset, frameCapacity: 1_600))
+            chunk.frameLength = 1_600
+            try writer.append(chunk, presentationTime: 1 + Double(index) / 10, arrivalOffset: 1)
+        }
+        writer.close()
+
+        let file = try AVAudioFile(forReading: root.appendingPathComponent("mic.caf"))
+        XCTAssertEqual(file.processingFormat.sampleRate, 48_000)
+        XCTAssertEqual(Double(file.length) / 48_000, 2, accuracy: 0.06)
+    }
+
     private func buffer(seconds: Double) throws -> AVAudioPCMBuffer {
         let format = try XCTUnwrap(
             AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1))

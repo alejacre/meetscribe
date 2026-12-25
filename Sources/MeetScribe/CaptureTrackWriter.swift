@@ -37,6 +37,7 @@ final class CaptureTrackWriter {
     private var file: AVAudioFile?
     private var timelineBase: Double?
     private(set) var framesWritten: AVAudioFramePosition = 0
+    private var converter: AVAudioConverter?
 
     init(url: URL) {
         self.url = url
@@ -48,15 +49,17 @@ final class CaptureTrackWriter {
         arrivalOffset: TimeInterval
     ) throws {
         let file = try openFile(format: pcm.format)
+        let format = file.processingFormat
+        let pcm = try converted(pcm, to: format)
         if let presentationTime, presentationTime.isFinite {
             let base = timelineBase ?? (arrivalOffset - presentationTime)
             timelineBase = base
             let padding = Self.paddingFrames(
                 timelinePosition: presentationTime + base,
                 framesWritten: framesWritten,
-                sampleRate: pcm.format.sampleRate)
+                sampleRate: format.sampleRate)
             if padding > 0 {
-                try writeSilence(frames: padding, format: pcm.format, to: file)
+                try writeSilence(frames: padding, format: format, to: file)
             }
         }
         try file.write(from: pcm)
@@ -140,6 +143,34 @@ final class CaptureTrackWriter {
             throw error
         }
         try fm.removeItem(at: capture)
+    }
+
+    /// A restarted capture may come from another input (headphones unplugged,
+    /// another microphone) with its own format. The file keeps the first one, so
+    /// writing the new buffers as they are would change their speed.
+    private func converted(
+        _ pcm: AVAudioPCMBuffer,
+        to format: AVAudioFormat
+    ) throws -> AVAudioPCMBuffer {
+        guard pcm.format != format else { return pcm }
+        if converter?.inputFormat != pcm.format {
+            converter = AVAudioConverter(from: pcm.format, to: format)
+            converter?.downmix = true // the voice can be on any input channel
+        }
+        let ratio = format.sampleRate / pcm.format.sampleRate
+        let capacity = AVAudioFrameCount((Double(pcm.frameLength) * ratio).rounded(.up)) + 64
+        guard let converter,
+              let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity)
+        else { throw CaptureFinalizationError.bufferUnavailable }
+        nonisolated(unsafe) var pending: AVAudioPCMBuffer? = pcm
+        var conversionError: NSError?
+        converter.convert(to: output, error: &conversionError) { _, status in
+            status.pointee = pending == nil ? .noDataNow : .haveData
+            defer { pending = nil }
+            return pending
+        }
+        if let conversionError { throw conversionError }
+        return output
     }
 
     private func openFile(format: AVAudioFormat) throws -> AVAudioFile {
