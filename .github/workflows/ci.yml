@@ -21,10 +21,9 @@ jobs:
         run: |
           swift --version
           xcodebuild -version
-      - name: Strict build
-        run: swift build -Xswiftc -warnings-as-errors
-      - name: Tests with coverage
+      - name: Strict build and tests with coverage
         env:
+          STRICT_WARNINGS: "1"
           TEST_TIMEOUT_SECONDS: "600"
         run: scripts/check-coverage.sh
       - name: Release build

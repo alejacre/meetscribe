@@ -11,6 +11,11 @@ elif [ -n "${1:-}" ]; then
     exit 2
 fi
 
+# CI sets this so one debug build serves both the warnings check and the tests.
+if [ "${STRICT_WARNINGS:-0}" = "1" ]; then
+    ARGS+=(-Xswiftc -warnings-as-errors)
+fi
+
 "${ARGS[@]}" &
 TEST_PID=$!
 
