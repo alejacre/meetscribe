@@ -206,6 +206,27 @@ final class OverlappingMeetingsTests: XCTestCase {
         await app.coordinator.stopRecording()
     }
 
+    func testRefusalThatArrivesAfterTheOtherStreamClosedStillStartsTheMeeting() async throws {
+        let app = try makeApp()
+        app.detector.onMeetingStart?(zoom)
+        try await wait { app.isRecording(self.zoom) }
+        let closing = Gate(), starting = Gate()
+        app.recorders.first?.onStop = { await closing.wait() }
+        app.detector.onMeetingEnd?(zoom)
+        try await wait { closing.isWaiting }
+        app.onStart = { _ in await starting.wait() }
+        app.failsToStart = { $0 === app.recorders[1] }
+        app.detector.onMeetingStart?(teams)
+        try await wait { starting.isWaiting }
+
+        closing.open()
+        try await wait { app.transcribed == ["zoom"] }
+        starting.open()
+
+        try await wait { app.isRecording(self.teams) }
+        await app.coordinator.stopRecording()
+    }
+
     func testStopAlsoStopsMeetingsThatWait() async throws {
         let app = try makeApp()
         app.detector.onMeetingStart?(zoom)

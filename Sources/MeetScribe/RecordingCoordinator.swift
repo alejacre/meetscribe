@@ -403,6 +403,10 @@ final class RecordingCoordinator: ObservableObject {
                 await self.restartCapture(recording, after: error)
             }
         }
+        // Remembered: that stream can close before this start reports its refusal.
+        let startedNextToCapture = active.contains {
+            $0 !== recording && $0.holdsCapture && $0.phase != .starting
+        }
         do {
             // Takes the folder name before another recording can choose it.
             try s.createFolder()
@@ -415,7 +419,11 @@ final class RecordingCoordinator: ObservableObject {
             syncState()
             s.removeAssetDirectoryIfEmpty()
             reportStartFailure(
-                error, recording: recording, trigger: trigger, audioMode: selectedAudioMode)
+                error,
+                recording: recording,
+                trigger: trigger,
+                audioMode: selectedAudioMode,
+                startedNextToCapture: startedNextToCapture)
             // Nothing is left whose stop would start them.
             if !active.contains(where: \.holdsCapture) { startWaitingMeetings() }
             return
@@ -450,11 +458,12 @@ final class RecordingCoordinator: ObservableObject {
         _ error: Error,
         recording: ActiveRecording,
         trigger: RecordingTriggerKind,
-        audioMode: RecordingAudioMode
+        audioMode: RecordingAudioMode,
+        startedNextToCapture: Bool
     ) {
         let reason = error.localizedDescription
         if let meeting = stillOn(recording), !recording.stopRequestedDuringStart {
-            if active.contains(where: \.holdsCapture) {
+            if startedNextToCapture || active.contains(where: \.holdsCapture) {
                 waiting[meeting.bundleID] = WaitingMeeting(
                     meeting: meeting, trigger: trigger, audioMode: audioMode)
                 addPrompt(meeting)
@@ -484,15 +493,11 @@ final class RecordingCoordinator: ObservableObject {
 
     /// The capture that kept these meetings out is gone.
     private func startWaitingMeetings() {
-        let meetings = waiting.values.sorted { $0.meeting.bundleID < $1.meeting.bundleID }
-        waiting = [:]
-        for item in meetings {
+        for bundleID in waiting.keys.sorted() {
             Task {
-                guard detectedMeetings[item.meeting.bundleID] != nil else {
-                    // It ended between the stop and this turn.
-                    reportNotRecorded(displayName(bundleID: item.meeting.bundleID))
-                    return
-                }
+                // Claimed here, not before: a stop or the end of the meeting that
+                // comes first finds it still waiting and reports it.
+                guard let item = waiting.removeValue(forKey: bundleID) else { return }
                 await startRecording(
                     trigger: item.trigger, meeting: item.meeting, audioMode: item.audioMode)
             }
