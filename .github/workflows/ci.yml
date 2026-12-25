@@ -13,22 +13,33 @@ concurrency:
 
 jobs:
   test:
-    runs-on: macos-15
+    # GitHub often has no free arm64 macOS runner and drops the job after 15
+    # minutes in the queue. Intel ones are free, and neither the build nor the
+    # tests need Apple Silicon (Whisper is faked). Install from a Mac with arm64.
+    runs-on: macos-15-intel
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 3
       - name: Toolchain
+        timeout-minutes: 2
         run: |
           swift --version
           xcodebuild -version
       - name: Strict build and tests with coverage
+        timeout-minutes: 14
         env:
           STRICT_WARNINGS: "1"
-          TEST_TIMEOUT_SECONDS: "600"
+          TEST_TIMEOUT_SECONDS: "720"
         run: scripts/check-coverage.sh
+      - name: Tests left the real recordings folder alone
+        timeout-minutes: 1
+        run: test ! -e "$HOME/Recordings"
       - name: Release build
+        timeout-minutes: 8
         run: swift build -c release -Xswiftc -warnings-as-errors
       - name: Validate metadata and scripts
+        timeout-minutes: 2
         run: |
           plutil -lint Info.plist MeetScribe.entitlements
           bash -n build.sh install.sh scripts/release.sh scripts/check-coverage.sh scripts/run-tests.sh scripts/check-docs.sh
