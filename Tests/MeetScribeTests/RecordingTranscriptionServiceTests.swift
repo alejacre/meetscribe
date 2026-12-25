@@ -79,6 +79,7 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         try session.createFolder()
         try Data("mic".utf8).write(to: session.micURL)
         try Data("system".utf8).write(to: session.systemURL)
+        try Data("mix".utf8).write(to: session.mixURL)
         let configuration = RecordingTranscriptionConfiguration(
             mlxWhisperPath: "/unused",
             whisperModel: "test/model",
@@ -770,6 +771,189 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         XCTAssertEqual(result.processorID, "test-command")
         XCTAssertEqual(manifest.transcript?.processorID, "test-command")
         XCTAssertFalse(FileManager.default.fileExists(atPath: session.noteURL.path))
+    }
+
+    func testRunKeepsTheRenamedTranscriptWhenTheProcessedNoteCannotBeWritten() throws {
+        let root = try temporaryDirectory("transcription-write-after-rename")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(root: root, start: Date(), appName: "zoom")
+        try session.createFolder()
+        let locked = LockedNote()
+        defer { locked.unlock() }
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: agentConfiguration(),
+            trackTranscriber: testTracks(),
+            processorFactory: .init { _ in SummaryProcessor() },
+            finalizer: .init { session, slug in
+                let note = try RecordingFinalizer.move(session, toTopicSlug: slug)
+                try locked.lock(note)
+                return note
+            })
+
+        XCTAssertNotEqual(result.finalSession.noteURL, session.noteURL)
+        XCTAssertNotNil(result.processingWarning)
+        let manifest = try RecordingManifestStore.load(from: result.finalSession.manifestURL)
+        XCTAssertEqual(manifest.lifecycle, .ready)
+        XCTAssertEqual(manifest.transcript?.processing?.phase, .failed)
+        XCTAssertEqual(try RecordingRecovery.recover(root: root, excluding: []).queued, [])
+    }
+
+    func testRunWhoseLastStateIsNotSavedIsNotTranscribedAgainAfterRestart() throws {
+        let root = try temporaryDirectory("transcription-manifest-after-rename")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(root: root, start: Date(), appName: "zoom")
+        try session.createFolder()
+        let locked = LockedNote()
+        defer { locked.unlock() }
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: agentConfiguration(),
+            trackTranscriber: testTracks(),
+            processorFactory: .init { _ in SummaryProcessor() },
+            finalizer: .init { session, slug in
+                let note = try RecordingFinalizer.move(session, toTopicSlug: slug)
+                // Atomic writes need to create a file next to the manifest.
+                try locked.lock(RecordingSession(existingNote: note).assetDir)
+                return note
+            })
+        locked.unlock()
+
+        XCTAssertTrue(result.processingWarning?.contains("transcript is saved") == true)
+        XCTAssertEqual(
+            try RecordingManifestStore.load(from: result.finalSession.manifestURL).lifecycle,
+            .transcribing)
+        let outcome = try RecordingRecovery.recover(root: root, excluding: [])
+        XCTAssertEqual(outcome.queued, [])
+        XCTAssertEqual(outcome.completed.map(\.lastPathComponent), [result.finalSession.noteURL.lastPathComponent])
+        let manifest = try RecordingManifestStore.load(from: result.finalSession.manifestURL)
+        XCTAssertEqual(manifest.lifecycle, .ready)
+        XCTAssertEqual(manifest.transcript?.model, "test/model")
+        XCTAssertEqual(manifest.transcript?.processorID, "test-agent")
+    }
+
+    func testRetryDoesNotSendAFinishedNoteToTheAgentAgain() throws {
+        let root = try temporaryDirectory("retry-finished-note")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(root: root, start: Date(), appName: "zoom")
+        try session.createFolder()
+        let first = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: agentConfiguration(),
+            trackTranscriber: testTracks(),
+            processorFactory: .init { _ in SummaryProcessor() })
+        // The state of that run was never saved.
+        try RecordingManifestStore.update(at: first.finalSession.manifestURL) { manifest in
+            manifest.transcript?.processorID = nil
+        }
+
+        let retried = try RecordingTranscriptionService.retryProcessing(
+            session: first.finalSession,
+            configuration: agentConfiguration(),
+            processorFactory: .init { _ in UnexpectedProcessor() })
+
+        XCTAssertEqual(retried.processorID, "test-agent")
+        XCTAssertNil(retried.processingWarning)
+    }
+
+    func testRetryReportsTheRenamedNoteWhenItsStateCannotBeSaved() throws {
+        let root = try temporaryDirectory("retry-manifest-after-rename")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(root: root, start: Date(), appName: "zoom")
+        try session.createFolder()
+        let note = TranscriptFormatter.format(
+            mic: [WhisperSegment(start: 0, end: 1, text: "Hello")],
+            system: [],
+            header: .init(date: "2026-12-01", app: "zoom", duration: "00:00:01", model: "test/model"))
+        try note.write(to: session.noteURL, atomically: true, encoding: .utf8)
+        let locked = LockedNote()
+        defer { locked.unlock() }
+
+        let result = try RecordingTranscriptionService.retryProcessing(
+            session: session,
+            configuration: agentConfiguration(),
+            processorFactory: .init { _ in SummaryProcessor() },
+            finalizer: .init { session, slug in
+                let note = try RecordingFinalizer.move(session, toTopicSlug: slug)
+                try locked.lock(RecordingSession(existingNote: note).assetDir)
+                return note
+            })
+
+        XCTAssertTrue(result.finalSession.basename.hasSuffix("release-plan"))
+        XCTAssertTrue(result.processingWarning?.contains("transcript is saved") == true)
+    }
+
+    func testRunSaysWhenOnlyOneTrackCouldBeRead() throws {
+        let root = try temporaryDirectory("transcription-one-track")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(root: root, start: Date(), appName: "zoom")
+        try session.createFolder()
+        try Data("broken".utf8).write(to: session.micCaptureURL)
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 24_000))
+        buffer.frameLength = 24_000
+        let writer = CaptureTrackWriter(url: session.systemCaptureURL)
+        try writer.append(buffer, presentationTime: 0, arrivalOffset: 0)
+        writer.close()
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: RecordingTranscriptionConfiguration(
+                mlxWhisperPath: "/unused", whisperModel: "test/model", agentConfiguration: .disabled),
+            trackTranscriber: testTracks())
+
+        XCTAssertTrue(result.processingWarning?.contains("only one side") == true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: result.finalSession.micCaptureURL.path))
+    }
+
+    func testRunKeepsSourceTracksWhenThereIsNoCombinedAudio() throws {
+        let root = try temporaryDirectory("transcription-retention-no-mix")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = RecordingSession(root: root, start: Date(), appName: "teams")
+        try session.createFolder()
+        try Data("mic".utf8).write(to: session.micURL)
+
+        let result = try RecordingTranscriptionService.run(
+            session: session,
+            configuration: RecordingTranscriptionConfiguration(
+                mlxWhisperPath: "/unused",
+                whisperModel: "test/model",
+                agentConfiguration: .disabled,
+                retentionConfiguration: RetentionConfiguration(
+                    deleteSourceTracksAfterTranscription: true)),
+            trackTranscriber: testTracks())
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: result.finalSession.micURL.path))
+    }
+
+    private struct SummaryProcessor: TranscriptProcessing {
+        let id = "test-agent"
+        func process(_ markdown: String, correction: String?) throws -> TranscriptProcessingResult? {
+            TranscriptProcessingResult(markdown: markdown, topicSlug: "release-plan")
+        }
+    }
+
+    private struct UnexpectedProcessor: TranscriptProcessing {
+        let id = "test-agent"
+        func process(_ markdown: String, correction: String?) throws -> TranscriptProcessingResult? {
+            XCTFail("the note was already processed")
+            return nil
+        }
+    }
+
+    /// Makes one path refuse writes, like a disk that fails at that moment.
+    private final class LockedNote: @unchecked Sendable {
+        private var url: URL?
+        func lock(_ url: URL) throws {
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: url.path)
+            self.url = url
+        }
+        func unlock() {
+            guard let url else { return }
+            try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: url.path)
+        }
     }
 
     private func agentConfiguration() -> RecordingTranscriptionConfiguration {

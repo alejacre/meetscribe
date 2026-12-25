@@ -6,6 +6,8 @@ enum RetentionService {
         configuration: RetentionConfiguration
     ) throws {
         guard configuration.deleteSourceTracksAfterTranscription else { return }
+        // Mixing can fail; then the tracks are the only audio there is.
+        guard FileManager.default.fileExists(atPath: session.mixURL.path) else { return }
         try removeExisting([session.micURL, session.systemURL])
     }
 

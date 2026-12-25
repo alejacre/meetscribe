@@ -17,21 +17,9 @@ struct TranscriptDocument: Equatable, Sendable {
     let unstructuredTranscript: String?
     let sourceApp: String?
     let duration: String?
+    /// The trailing `<!-- meetscribe: key=value, … -->` comment.
+    let metadata: [String: String]
     let rawMarkdown: String
-
-    var searchableText: String {
-        [
-            title,
-            date ?? "",
-            tags.joined(separator: " "),
-            summary ?? "",
-            decisions.joined(separator: " "),
-            actionItems.joined(separator: " "),
-            turns.map { "\($0.speaker) \($0.text)" }.joined(separator: " "),
-            unstructuredTranscript ?? "",
-            rawMarkdown,
-        ].joined(separator: " ")
-    }
 
     static func load(from url: URL) throws -> TranscriptDocument {
         parse(
@@ -60,7 +48,14 @@ struct TranscriptDocument: Equatable, Sendable {
             unstructuredTranscript: transcript.unstructured,
             sourceApp: metadata["app"],
             duration: metadata["duration"],
+            metadata: metadata,
             rawMarkdown: markdown)
+    }
+
+    /// The agent that finished this note, from its metadata comment.
+    static func processorID(in markdown: String) -> String? {
+        let metadata = parseMetadata(markdown.components(separatedBy: .newlines))
+        return metadata["cleaned"] == "true" ? metadata["processor"] : nil
     }
 
     /// Readable name for a note: `2026-08-20-ai-release-plan` is "AI release plan".

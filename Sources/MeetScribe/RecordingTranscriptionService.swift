@@ -131,10 +131,13 @@ enum RecordingTranscriptionService {
         // Convert crash-safe capture files left by an interrupted stop. A
         // track that cannot be converted keeps its capture file for a later
         // retry; transcription continues when the other track is usable.
+        var trackWarning: String?
         do {
             try session.finalizeCapturedTracks()
         } catch {
             guard session.hasReadableAudio else { throw error }
+            trackWarning = "One audio track could not be read, so the transcript has only one side; "
+                + "its capture file was kept. (\(error.localizedDescription))"
         }
 
         let tracks = try trackTranscriber.transcribe(session, configuration)
@@ -168,7 +171,7 @@ enum RecordingTranscriptionService {
         var topicSlug = TranscriptTopicSuggester.slug(
             mic: rawMic,
             system: system)
-        var processingWarning: String?
+        var processingWarning = trackWarning
         var processorID: String?
         var processingMetadata: TranscriptProcessingMetadata?
         if let processor = processorFactory.make(configuration.agentConfiguration)
@@ -184,7 +187,9 @@ enum RecordingTranscriptionService {
                 ?? topicSlug
             processorID = outcome.processorID
             processingMetadata = outcome.metadata
-            processingWarning = outcome.warning
+            processingWarning = [trackWarning, outcome.warning]
+                .compactMap { $0 }
+                .reduce(nil) { joined, warning in joined.map { "\($0) \(warning)" } ?? warning }
         }
 
         if topicSlug != nil || processorID != nil {
@@ -204,7 +209,8 @@ enum RecordingTranscriptionService {
                 processingWarning = [processingWarning, error.localizedDescription]
                     .compactMap { $0 }
                     .joined(separator: " ")
-                finalNote = session.noteURL
+                // `finalNote` stays: a failed rename leaves the old name, and
+                // after a good one the raw note already has the new name.
                 processorID = nil
                 if var metadata = processingMetadata {
                     metadata.phase = .failed
@@ -217,13 +223,22 @@ enum RecordingTranscriptionService {
         let finalSession = RecordingSession(
             existingNote: finalNote,
             start: session.start)
-        try RecordingManifestStore.update(at: finalSession.manifestURL) { manifest in
-            manifest.lifecycle = .ready
-            manifest.transcript = TranscriptRunMetadata(
-                completedAt: Date(),
-                model: configuration.whisperModel,
-                processorID: processorID,
-                processing: processingMetadata)
+        do {
+            try RecordingManifestStore.update(at: finalSession.manifestURL) { manifest in
+                manifest.lifecycle = .ready
+                manifest.transcript = TranscriptRunMetadata(
+                    completedAt: Date(),
+                    model: configuration.whisperModel,
+                    processorID: processorID,
+                    processing: processingMetadata)
+            }
+        } catch {
+            // The transcript is written. Failing here would transcribe the same
+            // audio again; launch recovery completes the manifest instead.
+            return RecordingTranscriptionResult(
+                finalSession: finalSession,
+                processingWarning: unsavedStateWarning(processingWarning, error),
+                processorID: processorID)
         }
         do {
             try RetentionService.applyPostTranscription(
@@ -270,6 +285,19 @@ enum RecordingTranscriptionService {
             throw ProcessingError.alreadyProcessed
         }
         let markdown = try String(contentsOf: session.noteURL, encoding: .utf8)
+        // An earlier run saved its result but not its state: complete the state
+        // instead of sending a finished note to the agent again.
+        if let processorID = TranscriptDocument.processorID(in: markdown) {
+            try RecordingManifestStore.update(at: session.manifestURL) { updated in
+                updated.lifecycle = .ready
+                var run = updated.transcript ?? transcript
+                run.processorID = processorID
+                run.processing = nil
+                updated.transcript = run
+            }
+            return RecordingTranscriptionResult(
+                finalSession: session, processingWarning: nil, processorID: processorID)
+        }
         let outcome = process(
             markdown,
             with: processor,
@@ -301,7 +329,6 @@ enum RecordingTranscriptionService {
                 processingWarning = [processingWarning, error.localizedDescription]
                     .compactMap { $0 }
                     .joined(separator: " ")
-                finalNote = session.noteURL
                 finalProcessorID = nil
                 if var metadata = processingMetadata {
                     metadata.phase = .failed
@@ -312,17 +339,28 @@ enum RecordingTranscriptionService {
         }
 
         let finalSession = RecordingSession(existingNote: finalNote, start: session.start)
-        try RecordingManifestStore.update(at: finalSession.manifestURL) { updated in
-            updated.lifecycle = .ready
-            var run = updated.transcript ?? transcript
-            run.processorID = finalProcessorID
-            run.processing = processingMetadata
-            updated.transcript = run
+        do {
+            try RecordingManifestStore.update(at: finalSession.manifestURL) { updated in
+                updated.lifecycle = .ready
+                var run = updated.transcript ?? transcript
+                run.processorID = finalProcessorID
+                run.processing = processingMetadata
+                updated.transcript = run
+            }
+        } catch {
+            // The note may already be processed and renamed: report where it is.
+            processingWarning = unsavedStateWarning(processingWarning, error)
         }
         return RecordingTranscriptionResult(
             finalSession: finalSession,
             processingWarning: processingWarning,
             processorID: finalProcessorID)
+    }
+
+    private static func unsavedStateWarning(_ warning: String?, _ error: any Error) -> String {
+        [warning, "The transcript is saved, but its state is not: \(error.localizedDescription)"]
+            .compactMap { $0 }
+            .joined(separator: " ")
     }
 
     /// Name for a note whose agent omitted the topic. The summary names the

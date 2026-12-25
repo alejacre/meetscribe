@@ -90,6 +90,55 @@ final class RecordingRecoveryTests: XCTestCase {
             .recording)
     }
 
+    func testOneRecordingThatCannotBeUpdatedDoesNotStopTheOthers() throws {
+        let root = try temporaryDirectory("recovery-isolated-failure")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let broken = try interruptedSession(root: root, lifecycle: .recorded, appName: "zoom")
+        let healthy = try interruptedSession(root: root, lifecycle: .recorded, appName: "teams")
+        for session in [broken, healthy] { try writeM4A(to: session.micURL) }
+        let files = FileManager.default
+        try files.setAttributes([.immutable: true], ofItemAtPath: broken.assetDir.path)
+        defer { try? files.setAttributes([.immutable: false], ofItemAtPath: broken.assetDir.path) }
+
+        let outcome = try RecordingRecovery.recover(root: root, excluding: [])
+
+        XCTAssertEqual(outcome.queued.map(\.lastPathComponent), [healthy.noteURL.lastPathComponent])
+        XCTAssertEqual(outcome.failed.map(\.lastPathComponent), [broken.noteURL.lastPathComponent])
+    }
+
+    func testRunInterruptedDuringTheAgentKeepsItsTranscriptAndLetsTheAgentRetry() throws {
+        let root = try temporaryDirectory("recovery-agent")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try interruptedSession(root: root, lifecycle: .transcribing)
+        try writeM4A(to: session.micURL)
+        let note = TranscriptFormatter.format(
+            mic: [WhisperSegment(start: 0, end: 1, text: "Hello")],
+            system: [],
+            header: .init(date: "2026-12-01", app: "zoom", duration: "00:00:01", model: "test/model"))
+        try note.write(to: session.noteURL, atomically: true, encoding: .utf8)
+
+        let outcome = try RecordingRecovery.recover(root: root, excluding: [], processorID: "kiro-cli")
+
+        XCTAssertEqual(outcome.queued, [])
+        XCTAssertEqual(outcome.completed.count, 1)
+        XCTAssertEqual(try String(contentsOf: session.noteURL, encoding: .utf8), note)
+        let records = try RecordingLibrary.recordings(root: root, limit: nil)
+        XCTAssertEqual(RecordingLibrary.automaticProcessingRetries(records).count, 1)
+    }
+
+    func testRecoveredTranscriptIsNotQueuedForAnAgentThatIsDisabled() throws {
+        let root = try temporaryDirectory("recovery-no-agent")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try interruptedSession(root: root, lifecycle: .transcribing)
+        try Data("## Transcript\n".utf8).write(to: session.noteURL)
+
+        XCTAssertEqual(try RecordingRecovery.recover(root: root, excluding: []).completed.count, 1)
+
+        let records = try RecordingLibrary.recordings(root: root, limit: nil)
+        XCTAssertEqual(records.first?.manifest?.lifecycle, .ready)
+        XCTAssertEqual(RecordingLibrary.automaticProcessingRetries(records), [])
+    }
+
     private func interruptedSession(
         root: URL,
         lifecycle: RecordingLifecycle,

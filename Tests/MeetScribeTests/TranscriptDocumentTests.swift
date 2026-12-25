@@ -128,7 +128,6 @@ final class TranscriptDocumentTests: XCTestCase {
             - Me: write the rollback steps
             - Dana: confirm the rota
             """)
-        XCTAssertTrue(document.searchableText.contains("confirm the rota"))
         XCTAssertNil(TranscriptDocument.parse(
             "## Transcript\n[00:00:03] **Me:** Hi.", filename: "a").shareText)
     }
@@ -144,8 +143,9 @@ final class TranscriptDocumentTests: XCTestCase {
             """,
             filename: "2026-08-20-release-planning")
 
-        XCTAssertTrue(document.searchableText.contains("Ship the recordings window"))
-        XCTAssertTrue(document.searchableText.contains("Search every local transcript"))
+        XCTAssertEqual(document.decisions.count, 1)
+        XCTAssertTrue(document.decisions.first?.contains("Ship the recordings window") == true)
+        XCTAssertTrue(document.turns.map(\.text).joined().contains("Search every local transcript"))
     }
 
     func testMissingOptionalSectionsProducesReadableDocument() {
@@ -160,7 +160,6 @@ final class TranscriptDocumentTests: XCTestCase {
         XCTAssertEqual(
             document.unstructuredTranscript,
             "A legacy transcript without timestamped turns.")
-        XCTAssertTrue(document.searchableText.contains("legacy transcript"))
     }
 
     func testDuplicateMetadataKeysUseLastValueWithoutCrashing() {
@@ -191,6 +190,5 @@ final class TranscriptDocumentTests: XCTestCase {
         XCTAssertEqual(
             document.turns[0].text,
             "The first line wraps\nonto a second line with searchable details.")
-        XCTAssertTrue(document.searchableText.contains("searchable details"))
     }
 }

@@ -11,6 +11,7 @@ final class RecordingBackgroundWorkController {
     private var activePublications: Set<String> = []
     private var lastTranscriptionFailure: (key: String, message: String)?
     private var lastPublicationFailure: (key: String, message: String)?
+    private var processingWarnings: [String: String] = [:]
     /// Whisper and the transcript agent saturate the GPU and memory, so jobs
     /// run one at a time. The runners block (subprocesses, capacity backoff),
     /// so they run on GCD threads instead of the Swift cooperative pool.
@@ -62,7 +63,8 @@ final class RecordingBackgroundWorkController {
                     self?.finishProcessingFailure(
                         description,
                         session: session,
-                        key: key)
+                        key: key,
+                        destinationConfiguration: destinationConfiguration)
                 }
             }
         }
@@ -182,11 +184,11 @@ final class RecordingBackgroundWorkController {
         let finalNote = result.finalSession.noteURL
         if let processingWarning = result.processingWarning {
             notifier.notify(
-                title: "Transcript agent skipped",
+                title: "Transcript needs attention",
                 body: processingWarning,
                 category: "INFO",
                 userInfo: ["notePath": finalNote.path])
-            state.lastError = processingWarning
+            recordProcessingWarning(processingWarning, session: result.finalSession)
         } else {
             clearTranscriptionFailure(for: key)
         }
@@ -201,6 +203,24 @@ final class RecordingBackgroundWorkController {
                 configuration: destinationConfiguration)
         }
         finishTranscriptionWork(key: key)
+    }
+
+    /// A note recovered at launch waits for the agent before its export. If the
+    /// agent fails, the raw transcript is exported, as after a normal run.
+    private func publishIfNeverRequested(
+        _ session: RecordingSession,
+        configuration: DestinationConfiguration
+    ) {
+        guard RecordingManifestStore.loadIfPresent(from: session.manifestURL)?
+            .publicationRequestedAt == nil
+        else { return }
+        publish(session: session, configuration: configuration)
+    }
+
+    /// Keyed by the final folder: a retry starts from the renamed note.
+    private func recordProcessingWarning(_ warning: String, session: RecordingSession) {
+        processingWarnings[session.assetDir.standardizedFileURL.path] = warning
+        state.lastError = warning
     }
 
     private func finishTranscriptionFailure(
@@ -229,9 +249,13 @@ final class RecordingBackgroundWorkController {
                 body: warning,
                 category: "INFO",
                 userInfo: ["notePath": finalNote.path])
-            state.lastError = warning
+            recordProcessingWarning(warning, session: result.finalSession)
+            publishIfNeverRequested(result.finalSession, configuration: destinationConfiguration)
         } else if let processorID = result.processorID {
-            state.lastError = nil
+            // Only this note's own warning: another failure is still true.
+            if let warning = processingWarnings.removeValue(forKey: key), state.lastError == warning {
+                state.lastError = nil
+            }
             notifier.notify(
                 title: "Transcript processed",
                 body: "Completed with \(processorID).",
@@ -249,10 +273,11 @@ final class RecordingBackgroundWorkController {
     private func finishProcessingFailure(
         _ description: String,
         session: RecordingSession,
-        key: String
+        key: String,
+        destinationConfiguration: DestinationConfiguration
     ) {
-        let warning = "Transcript processing failed: \(description)"
-        state.lastError = warning
+        publishIfNeverRequested(session, configuration: destinationConfiguration)
+        recordProcessingWarning("Transcript processing failed: \(description)", session: session)
         notifier.notify(
             title: "Transcript processing failed",
             body: "The local transcript is unchanged.",
