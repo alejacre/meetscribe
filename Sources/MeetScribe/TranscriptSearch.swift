@@ -1,24 +1,5 @@
 import Foundation
 
-struct SearchHit: Identifiable, Sendable {
-    let id: UUID
-    let folder: URL
-    let file: URL
-    let line: String
-
-    init(
-        id: UUID = UUID(),
-        folder: URL,
-        file: URL,
-        line: String
-    ) {
-        self.id = id
-        self.folder = folder
-        self.file = file
-        self.line = line
-    }
-}
-
 struct TranscriptTextLoader: Sendable {
     let load: @Sendable (URL) throws -> String
 
@@ -47,49 +28,6 @@ actor TranscriptSearchIndex {
         self.loader = loader
     }
 
-    func search(_ query: String, root: URL) -> [SearchHit] {
-        let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedQuery.isEmpty, !Task.isCancelled else { return [] }
-
-        let rootKey = root.standardizedFileURL.path
-        let notes = TranscriptSearch.managedNotes(root: root)
-        let activePaths = Set(notes.map { $0.standardizedFileURL.path })
-        var entries = entriesByRoot[rootKey] ?? [:]
-        entries = entries.filter { activePaths.contains($0.key) }
-        defer { entriesByRoot[rootKey] = entries }
-
-        var hits: [SearchHit] = []
-        for markdown in notes {
-            guard !Task.isCancelled else { return [] }
-            let path = markdown.standardizedFileURL.path
-            guard let signature = Self.signature(for: markdown) else { continue }
-
-            let indexed: IndexedTranscript
-            if let cached = entries[path], cached.signature == signature {
-                indexed = cached
-            } else {
-                guard let text = try? loader.load(markdown) else { continue }
-                indexed = IndexedTranscript(
-                    signature: signature,
-                    lines: text.split(separator: "\n").map(String.init))
-                entries[path] = indexed
-            }
-
-            for line in indexed.lines {
-                guard !Task.isCancelled else { return [] }
-                guard line.localizedCaseInsensitiveContains(normalizedQuery) else {
-                    continue
-                }
-                hits.append(SearchHit(
-                    folder: markdown,
-                    file: markdown,
-                    line: line.trimmingCharacters(in: .whitespaces)))
-                if hits.count >= 100 { return hits }
-            }
-        }
-        return hits
-    }
-
     func matchingRecordingIDs(_ query: String, root: URL) -> Set<String> {
         let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedQuery.isEmpty, !Task.isCancelled else { return [] }
@@ -115,10 +53,6 @@ actor TranscriptSearchIndex {
             matches.insert(RecordingSession(existingNote: markdown).assetDir.standardizedFileURL.path)
         }
         return matches
-    }
-
-    func remove(root: URL) {
-        entriesByRoot.removeValue(forKey: root.standardizedFileURL.path)
     }
 
     private static func signature(for url: URL) -> Signature? {
@@ -152,10 +86,6 @@ actor TranscriptSearchIndex {
 }
 
 enum TranscriptSearch {
-    static func search(_ query: String, root: URL) async -> [SearchHit] {
-        await TranscriptSearchIndex.shared.search(query, root: root)
-    }
-
     static func matchingRecordingIDs(_ query: String, root: URL) async -> Set<String> {
         await TranscriptSearchIndex.shared.matchingRecordingIDs(query, root: root)
     }

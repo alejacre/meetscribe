@@ -52,6 +52,7 @@ final class MeetingDetector {
         let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
         }
+        t.tolerance = interval / 3 // lets macOS group the wake-ups
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -103,13 +104,6 @@ final class MeetingDetector {
         for meeting in started.sorted(by: Self.orderMeetings) {
             onMeetingStart?(meeting)
         }
-    }
-
-    nonisolated static func changes(
-        previous: Set<DetectedMeeting>,
-        active: Set<DetectedMeeting>
-    ) -> (started: Set<DetectedMeeting>, ended: Set<DetectedMeeting>) {
-        (active.subtracting(previous), previous.subtracting(active))
     }
 
     private nonisolated static func orderMeetings(_ lhs: DetectedMeeting, _ rhs: DetectedMeeting) -> Bool {

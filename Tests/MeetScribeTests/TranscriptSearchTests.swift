@@ -14,31 +14,21 @@ final class TranscriptSearchTests: XCTestCase {
         try Data("Alpha unmanaged\n".utf8).write(
             to: root.appendingPathComponent("personal-note.md"))
 
-        let hits = await TranscriptSearch.search("alpha", root: root)
+        let matches = await TranscriptSearch.matchingRecordingIDs("alpha", root: root)
 
-        XCTAssertEqual(hits.count, 1)
-        XCTAssertEqual(
-            hits.first?.file.standardizedFileURL,
-            managed.noteURL.standardizedFileURL)
-        XCTAssertEqual(hits.first?.line, "Alpha line")
+        XCTAssertEqual(matches, [managed.assetDir.standardizedFileURL.path])
     }
 
-    func testSearchTrimsBlankQueriesAndCapsResults() async throws {
-        let root = try temporaryDirectory("search-limit")
+    func testBlankQueryMatchesNothing() async throws {
+        let root = try temporaryDirectory("search-blank")
         defer { try? FileManager.default.removeItem(at: root) }
-        let managed = RecordingSession(
-            root: root,
-            start: Date(),
-            appName: "zoom")
+        let managed = RecordingSession(root: root, start: Date(), appName: "zoom")
         try managed.createFolder()
-        let lines = (0..<150).map { "match \($0)" }.joined(separator: "\n")
-        try Data(lines.utf8).write(to: managed.noteURL)
+        try Data("a line\n".utf8).write(to: managed.noteURL)
 
-        let blank = await TranscriptSearch.search("  \n ", root: root)
-        let capped = await TranscriptSearch.search("match", root: root)
+        let blank = await TranscriptSearch.matchingRecordingIDs("  \n ", root: root)
 
         XCTAssertTrue(blank.isEmpty)
-        XCTAssertEqual(capped.count, 100)
     }
 
     func testCancelledSearchReturnsNoPartialResults() async throws {
@@ -55,7 +45,7 @@ final class TranscriptSearchTests: XCTestCase {
         }
 
         let task = Task {
-            await TranscriptSearch.search("match", root: root)
+            await TranscriptSearch.matchingRecordingIDs("match", root: root)
         }
         task.cancel()
 
@@ -78,8 +68,8 @@ final class TranscriptSearchTests: XCTestCase {
             return try String(contentsOf: url, encoding: .utf8)
         })
 
-        let first = await index.search("alpha", root: root)
-        let cached = await index.search("second", root: root)
+        let first = await index.matchingRecordingIDs("alpha", root: root)
+        let cached = await index.matchingRecordingIDs("second", root: root)
 
         XCTAssertEqual(first.count, 1)
         XCTAssertEqual(cached.count, 1)
@@ -91,15 +81,14 @@ final class TranscriptSearchTests: XCTestCase {
         try FileManager.default.setAttributes(
             [.modificationDate: Date().addingTimeInterval(5)],
             ofItemAtPath: managed.noteURL.path)
-        let refreshed = await index.search("beta", root: root)
+        let refreshed = await index.matchingRecordingIDs("beta", root: root)
 
         XCTAssertEqual(refreshed.count, 1)
         XCTAssertEqual(reads.value, 2)
 
         try FileManager.default.removeItem(at: managed.noteURL)
-        let deleted = await index.search("beta", root: root)
+        let deleted = await index.matchingRecordingIDs("beta", root: root)
         XCTAssertTrue(deleted.isEmpty)
-        await index.remove(root: root)
     }
 
     private func temporaryDirectory(_ label: String) throws -> URL {
