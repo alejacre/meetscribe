@@ -115,9 +115,10 @@ final class LibraryRefreshTests: XCTestCase {
 
         state.isMenuOpen = false
         XCTAssertEqual(state.menuRecordings, [after])
-        XCTAssertEqual(state.menuMeetingPrompts, [])
-        state.phase = .idle
+        // A meeting can be recorded next to another one, so its prompt stays.
         XCTAssertEqual(state.menuMeetingPrompts, [zoom])
+        state.pendingMeetingPrompts = []
+        XCTAssertEqual(state.menuMeetingPrompts, [])
     }
 
     func testSearchMatchesTheTitleShownInTheList() async throws {

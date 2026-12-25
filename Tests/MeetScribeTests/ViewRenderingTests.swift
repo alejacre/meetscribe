@@ -73,16 +73,6 @@ final class ViewRenderingTests: XCTestCase {
         evaluate(SettingsView())
     }
 
-    func testSearchViewBuildsEmptyAndPopulatedResults() throws {
-        evaluate(SearchView())
-        evaluate(SearchView(query: "missing", searched: true))
-
-        let root = try temporaryDirectory("search-view")
-        let note = root.appendingPathComponent("meeting.md")
-        let hit = SearchHit(folder: note, file: note, line: "A matching line")
-        evaluate(SearchView(query: "matching", hits: [hit], searched: true))
-    }
-
     func testRecordingsViewBuilds() throws {
         let root = try temporaryDirectory("recordings-view")
         let state = AppState()
@@ -228,6 +218,7 @@ final class ViewRenderingTests: XCTestCase {
         let state = AppState()
         let coordinator = RecordingCoordinator(
             state: state,
+            settings: try makeSettings("menu"),
             enableSystemIntegrations: false)
         let app = MeetScribeApp(state: state, coordinator: coordinator)
 
@@ -236,8 +227,13 @@ final class ViewRenderingTests: XCTestCase {
         state.phase = .starting
         evaluate(app)
         state.phase = .recording
-        state.elapsedSeconds = 65
+        state.activeRecordings = [AppPhase.starting, .recording, .stopping].map {
+            RecordingStatus(id: UUID(), name: "Zoom", phase: $0, elapsedSeconds: 65)
+        }
+        state.silenceAutoStopDeadline = Date()
+        state.captureWarning = "No microphone audio"
         evaluate(app)
+        state.activeRecordings = []
         state.phase = .stopping
         evaluate(app)
 

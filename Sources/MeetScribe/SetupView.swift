@@ -4,8 +4,10 @@ struct SetupView: View {
     @StateObject private var model: SetupModel
     @Environment(\.dismiss) private var dismiss
 
-    init(model: SetupModel = SetupModel()) {
-        _model = StateObject(wrappedValue: model)
+    /// Built only when the window opens: the menu evaluates its scene often, and a
+    /// `SetupModel` creates the recordings folder.
+    init(model: @autoclosure @escaping () -> SetupModel = SetupModel()) {
+        _model = StateObject(wrappedValue: model())
     }
 
     var body: some View {

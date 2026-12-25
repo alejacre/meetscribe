@@ -3,11 +3,12 @@ import XCTest
 
 @MainActor
 final class RecordingCoordinatorTests: XCTestCase {
-    func testStopRequestedDuringStartupStopsAfterCaptureStarts() async {
+    func testStopRequestedDuringStartupStopsAfterCaptureStarts() async throws {
         let recorder = SuspendedRecorder()
         let state = AppState()
         let coordinator = RecordingCoordinator(
             state: state,
+            settings: try isolatedSettings(),
             recorderFactory: { recorder },
             mixer: { _ in throw TestError.expected },
             enableSystemIntegrations: false)
@@ -24,10 +25,11 @@ final class RecordingCoordinatorTests: XCTestCase {
         XCTAssertEqual(state.phase, .idle)
     }
 
-    func testSuccessfulTranscriptionDoesNotClearAnotherRecordingFailure() {
+    func testSuccessfulTranscriptionDoesNotClearAnotherRecordingFailure() throws {
         let state = AppState()
         let coordinator = RecordingCoordinator(
             state: state,
+            settings: try isolatedSettings(),
             enableSystemIntegrations: false)
 
         coordinator.recordTranscriptionFailure("temporary failure", for: "recording-a")
@@ -36,10 +38,11 @@ final class RecordingCoordinatorTests: XCTestCase {
         XCTAssertEqual(state.lastError, "Transcription failed: temporary failure")
     }
 
-    func testSuccessfulRetryClearsMatchingTranscriptionFailure() {
+    func testSuccessfulRetryClearsMatchingTranscriptionFailure() throws {
         let state = AppState()
         let coordinator = RecordingCoordinator(
             state: state,
+            settings: try isolatedSettings(),
             enableSystemIntegrations: false)
 
         coordinator.recordTranscriptionFailure("temporary failure", for: "recording-a")
@@ -48,10 +51,11 @@ final class RecordingCoordinatorTests: XCTestCase {
         XCTAssertNil(state.lastError)
     }
 
-    func testSuccessfulRetryPreservesNewerUnrelatedWarning() {
+    func testSuccessfulRetryPreservesNewerUnrelatedWarning() throws {
         let state = AppState()
         let coordinator = RecordingCoordinator(
             state: state,
+            settings: try isolatedSettings(),
             enableSystemIntegrations: false)
 
         coordinator.recordTranscriptionFailure("temporary failure", for: "recording-a")
@@ -61,10 +65,11 @@ final class RecordingCoordinatorTests: XCTestCase {
         XCTAssertEqual(state.lastError, "Publishing failed: repository unavailable")
     }
 
-    func testPromptRecordingTargetsSelectedMeetingApplication() async {
+    func testPromptRecordingTargetsSelectedMeetingApplication() async throws {
         let recorder = CapturingFailingRecorder()
         let coordinator = RecordingCoordinator(
             state: AppState(),
+            settings: try isolatedSettings(),
             recorderFactory: { recorder },
             enableSystemIntegrations: false)
         let meeting = DetectedMeeting(
@@ -76,10 +81,11 @@ final class RecordingCoordinatorTests: XCTestCase {
         XCTAssertEqual(recorder.targetBundleID, meeting.bundleID)
     }
 
-    func testManualRecordingDoesNotInheritMeetingTarget() async {
+    func testManualRecordingDoesNotInheritMeetingTarget() async throws {
         let recorder = CapturingFailingRecorder()
         let coordinator = RecordingCoordinator(
             state: AppState(),
+            settings: try isolatedSettings(),
             recorderFactory: { recorder },
             enableSystemIntegrations: false)
 
@@ -88,10 +94,11 @@ final class RecordingCoordinatorTests: XCTestCase {
         XCTAssertNil(recorder.targetBundleID)
     }
 
-    func testRecordingForwardsExplicitAudioMode() async {
+    func testRecordingForwardsExplicitAudioMode() async throws {
         let recorder = CapturingFailingRecorder()
         let coordinator = RecordingCoordinator(
             state: AppState(),
+            settings: try isolatedSettings(),
             recorderFactory: { recorder },
             enableSystemIntegrations: false)
 
@@ -771,6 +778,7 @@ final class RecordingCoordinatorTests: XCTestCase {
 
         coordinator.keepRecording(at: start.addingTimeInterval(250))
         XCTAssertNil(state.silenceAutoStopDeadline)
+        await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(290))
         await coordinator.handleRecordingTimerTick(at: start.addingTimeInterval(320))
 
         XCTAssertEqual(recorder.stopCount, 0)
@@ -1085,6 +1093,17 @@ final class RecordingCoordinatorTests: XCTestCase {
         func release() {
             semaphore.signal()
         }
+    }
+
+    /// For tests that need no folder of their own: never the user's recordings.
+    private func isolatedSettings() throws -> Settings {
+        let root = try temporaryDirectory("coordinator-isolated")
+        let (settings, suite) = try makeSettings(root: root)
+        addTeardownBlock {
+            TestDefaults.purge(suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        return settings
     }
 
     private func makeSettings(root: URL) throws -> (Settings, String) {

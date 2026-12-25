@@ -20,8 +20,14 @@ struct CaptureHealth: Equatable, Sendable {
 
 enum CaptureRestartError: Error, LocalizedError {
     case unsupported
+    case stopped
 
-    var errorDescription: String? { "This recorder cannot restart capture." }
+    var errorDescription: String? {
+        switch self {
+        case .unsupported: "This recorder cannot restart capture."
+        case .stopped: "The recording was stopped."
+        }
+    }
 }
 
 protocol AudioRecording: AnyObject, Sendable {
@@ -37,13 +43,18 @@ protocol AudioRecording: AnyObject, Sendable {
     /// Starts a new capture stream after the previous one died, appending to
     /// the same track files.
     func restart() async throws
+    /// Ends the capture and closes its files. Nothing listens afterwards, even
+    /// if it throws or a restart was under way.
     func stop() async throws
+    /// Turns the closed capture files into the final tracks; can take minutes.
+    func finishFiles() async throws
 }
 
 extension AudioRecording {
     var lastMeetingAudioActivityAt: Date? { nil }
     var captureHealth: CaptureHealth { CaptureHealth() }
     func restart() async throws { throw CaptureRestartError.unsupported }
+    func finishFiles() async throws {}
 }
 
 final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
@@ -65,6 +76,8 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
     }
 
     private var stream: SCStream?
+    /// A start or restart that finishes after `stop` must not leave a stream on.
+    private var isStopped = false
     // Writers and timeline are only touched on `queue`.
     private var micWriter: CaptureTrackWriter?
     private var systemWriter: CaptureTrackWriter?
@@ -103,6 +116,7 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
             sourceWarningValue = nil
             lastMeetingAudioActivityValue = nil
             healthValue = CaptureHealth()
+            isStopped = false
         }
         try session.createFolder()
         self.session = session
@@ -184,10 +198,14 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
         if capturesMicrophone {
             try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue)
         }
-        stateLock.withLock { self.stream = stream }
+        try stateLock.withLock {
+            guard !isStopped else { throw CaptureRestartError.stopped }
+            self.stream = stream
+        }
         do {
             try await stream.startCapture()
-            stateLock.withLock {
+            try stateLock.withLock {
+                guard !isStopped else { throw CaptureRestartError.stopped }
                 let now = Date()
                 lastMeetingAudioActivityValue = lastMeetingAudioActivityValue ?? now
                 // Restart the microphone stall clock for the new stream.
@@ -197,27 +215,25 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
             }
         } catch {
             try? await stream.stopCapture()
-            stateLock.withLock { self.stream = nil }
+            stateLock.withLock { if self.stream === stream { self.stream = nil } }
             throw error
         }
     }
 
     func stop() async throws {
         let active = stateLock.withLock {
+            isStopped = true
             let active = stream
             stream = nil
             return active
         }
-        var stopError: Error?
-        do { try await active?.stopCapture() }
-        catch { stopError = error }
-        queue.sync { closeWriters() } // flush/close
-        if let session {
-            try await Self.finalizeTracks(session)
-            try session.secureFile(session.micURL)
-            try session.secureFile(session.systemURL)
-        }
-        if let stopError { throw stopError }
+        defer { queue.sync { closeWriters() } } // flush/close
+        try await active?.stopCapture()
+    }
+
+    func finishFiles() async throws {
+        guard let session else { return }
+        try await Self.finalizeTracks(session)
     }
 
     private func closeWriters() {
@@ -245,7 +261,8 @@ final class AudioRecorder: NSObject, AudioRecording, SCStreamOutput, SCStreamDel
     // MARK: SCStreamDelegate
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         let callback = stateLock.withLock {
-            guard self.stream != nil else { return nil as ((Error) -> Void)? }
+            // A late callback of a replaced stream says nothing about the new one.
+            guard self.stream === stream else { return nil as ((Error) -> Void)? }
             self.stream = nil
             return streamDiedHandler
         }

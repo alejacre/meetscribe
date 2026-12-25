@@ -12,6 +12,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
     var onKeepRecordingAction: (() -> Void)?
     var onRetryAction: ((URL) -> Void)?
     var isEnabled = true
+    /// Observes every notification before it is handed to the system, also when
+    /// delivery is off, so tests can check what the user is told.
+    var onNotify: ((_ title: String, _ body: String, _ category: String) -> Void)?
 
     /// Wires the delegate and notification categories. Does NOT request authorization:
     /// on first run the setup wizard asks (sequenced with the other permissions);
@@ -48,6 +51,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
     }
 
     func notify(title: String, body: String, category: String, userInfo: [String: String] = [:]) {
+        onNotify?(title, body, category)
         guard isEnabled else { return }
         let content = UNMutableNotificationContent()
         content.title = title

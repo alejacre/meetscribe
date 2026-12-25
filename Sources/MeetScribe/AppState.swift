@@ -7,10 +7,19 @@ enum AppPhase: Equatable {
     case stopping
 }
 
+/// One of the recordings in progress, as the menu shows it.
+struct RecordingStatus: Identifiable, Equatable {
+    let id: UUID
+    let name: String
+    let phase: AppPhase
+    let elapsedSeconds: Int
+}
+
 @MainActor
 final class AppState: ObservableObject {
-    @Published var phase: AppPhase = .idle { didSet { syncMenuContent() } }
-    @Published var elapsedSeconds: Int = 0
+    @Published var phase: AppPhase = .idle
+    /// Oldest first. `phase` sums them up.
+    @Published var activeRecordings: [RecordingStatus] = []
     /// Set during the last minute before a silent meeting recording auto-stops.
     @Published var silenceAutoStopDeadline: Date?
     @Published var transcribingCount: Int = 0
@@ -50,7 +59,6 @@ final class AppState: ObservableObject {
     private func syncMenuContent() {
         guard !isMenuOpen else { return }
         if menuRecordings != recentRecordings { menuRecordings = recentRecordings }
-        let prompts = phase == .idle ? pendingMeetingPrompts : []
-        if menuMeetingPrompts != prompts { menuMeetingPrompts = prompts }
+        if menuMeetingPrompts != pendingMeetingPrompts { menuMeetingPrompts = pendingMeetingPrompts }
     }
 }

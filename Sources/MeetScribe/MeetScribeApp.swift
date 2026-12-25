@@ -29,7 +29,7 @@ struct MeetScribeApp: App {
         }
         SensitiveFilePermissions.install()
         let s = AppState()
-        let coordinator = RecordingCoordinator(state: s)
+        let coordinator = RecordingCoordinator(state: s, settings: Settings())
         MeetScribeAppDelegate.coordinator = coordinator
         _state = StateObject(wrappedValue: s)
         _coordinator = StateObject(wrappedValue: coordinator)
@@ -54,8 +54,7 @@ struct MeetScribeApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            switch state.phase {
-            case .idle:
+            if state.phase == .idle || state.phase == .stopping {
                 Button("Record computer + microphone") {
                     Task {
                         await coordinator.startRecording(
@@ -68,19 +67,28 @@ struct MeetScribeApp: App {
                             audioMode: .systemOnly)
                     }
                 }
-            case .starting:
-                Button("Cancel recording startup") { Task { await coordinator.stopRecording() } }
-            case .recording:
-                Button("Stop recording (\(TranscriptFormatter.hms(Double(state.elapsedSeconds))))") {
-                    Task { await coordinator.stopRecording() }
-                }
-                if state.silenceAutoStopDeadline != nil {
-                    Button("Keep recording (no meeting audio, stopping soon)") {
-                        coordinator.keepRecording()
+            }
+            ForEach(state.activeRecordings) { recording in
+                switch recording.phase {
+                case .idle:
+                    EmptyView()
+                case .starting:
+                    Button("Cancel recording startup: \(recording.name)") {
+                        Task { await coordinator.stopRecording(id: recording.id) }
                     }
+                case .recording:
+                    let elapsed = TranscriptFormatter.hms(Double(recording.elapsedSeconds))
+                    Button("Stop recording \(recording.name) (\(elapsed))") {
+                        Task { await coordinator.stopRecording(id: recording.id) }
+                    }
+                case .stopping:
+                    Text("Saving \(recording.name)…")
                 }
-            case .stopping:
-                Text("Stopping recording…")
+            }
+            if state.silenceAutoStopDeadline != nil {
+                Button("Keep recording (no meeting audio, stopping soon)") {
+                    coordinator.keepRecording()
+                }
             }
             if state.transcribingCount > 0 {
                 Text(state.transcribingCount == 1 ? "Transcribing 1 recording…"
@@ -131,7 +139,9 @@ struct MeetScribeApp: App {
             if !state.menuRecordings.isEmpty {
                 Menu("Recent recordings") {
                     ForEach(state.menuRecordings) { record in
-                        let session = RecordingSession(existingNote: record.noteURL)
+                        // From the record: the menu redraws every second while
+                        // recording, and a session would read the manifest again.
+                        let audio = record.assetDir.appendingPathComponent("audio.m4a")
                         Menu(menuTitle(record)) {
                             Button("Open transcript") {
                                 withCurrent(record) {
@@ -181,7 +191,7 @@ struct MeetScribeApp: App {
                                         RecordingSession(existingNote: $0.noteURL).mixURL)
                                 }
                             }
-                                .disabled(!FileManager.default.fileExists(atPath: session.mixURL.path))
+                                .disabled(!FileManager.default.fileExists(atPath: audio.path))
                             Button("Show in Finder") {
                                 withCurrent(record) {
                                     NSWorkspace.shared.activateFileViewerSelecting([
@@ -289,10 +299,13 @@ struct MeetScribeApp: App {
 
     private var iconName: String {
         switch state.phase {
-        case .recording: return "record.circle.fill"
+        case .recording:
+            return state.captureWarning == nil ? "record.circle.fill" : "exclamationmark.triangle.fill"
         case .starting, .stopping: return "hourglass"
         case .idle:
-            return state.transcribingCount > 0 || state.publishingCount > 0 ? "hourglass" : "waveform"
+            if state.transcribingCount > 0 || state.publishingCount > 0 { return "hourglass" }
+            // Visible even when notifications are off or were missed.
+            return state.lastError == nil ? "waveform" : "exclamationmark.triangle"
         }
     }
 
@@ -301,9 +314,12 @@ struct MeetScribeApp: App {
         case .idle:
             if state.transcribingCount > 0 { "MeetScribe transcribing" }
             else if state.publishingCount > 0 { "MeetScribe publishing" }
+            else if state.lastError != nil { "MeetScribe idle, with a warning" }
             else { "MeetScribe idle" }
         case .starting: "MeetScribe starting recording"
-        case .recording: "MeetScribe recording"
+        case .recording:
+            state.captureWarning == nil
+                ? "MeetScribe recording" : "MeetScribe recording, with a problem"
         case .stopping: "MeetScribe stopping recording"
         }
     }

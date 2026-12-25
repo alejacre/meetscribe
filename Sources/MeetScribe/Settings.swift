@@ -66,10 +66,16 @@ struct Settings: @unchecked Sendable {
     var agentConfiguration: AgentConfiguration {
         get {
             if let stored: AgentConfiguration = decode(Key.agentConfiguration) {
-                encode(stored, forKey: Key.agentConfiguration)
-                d.removeObject(forKey: Key.claudeCleanupEnabled)
+                // Rewrites a removed provider name once. The menu reads this often.
+                if (try? JSONEncoder().encode(stored)) != d.data(forKey: Key.agentConfiguration) {
+                    encode(stored, forKey: Key.agentConfiguration)
+                }
+                if d.object(forKey: Key.claudeCleanupEnabled) != nil {
+                    d.removeObject(forKey: Key.claudeCleanupEnabled)
+                }
                 return stored
             }
+            guard d.object(forKey: Key.claudeCleanupEnabled) != nil else { return .disabled }
             let migrated = d.object(forKey: Key.claudeCleanupEnabled) as? Bool == true
                 ? AgentConfiguration.kiroCLI
                 : AgentConfiguration.disabled

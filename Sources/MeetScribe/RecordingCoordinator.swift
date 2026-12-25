@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Synchronization
 
 @MainActor
 final class RecordingCoordinator: ObservableObject {
@@ -13,6 +14,8 @@ final class RecordingCoordinator: ObservableObject {
     /// A recording with no linked meeting that hears nothing for this long is
     /// probably capturing the wrong source.
     static let silentCaptureInterval: TimeInterval = 180
+    /// A longer pause between two one-second ticks means the Mac was asleep.
+    static let sleepGap: TimeInterval = 60
     static let defaultCaptureRestartDelays: [TimeInterval] = [1, 3, 10]
 
     struct CaptureProblem: Equatable {
@@ -21,11 +24,76 @@ final class RecordingCoordinator: ObservableObject {
         let message: String
     }
 
+    /// One recording from its start until its files are closed. Each has its own
+    /// capture stream and folder, so overlapping meetings do not affect each other.
+    @MainActor
+    private final class ActiveRecording {
+        let recorder: any AudioRecording
+        let session: RecordingSession
+        let meeting: DetectedMeeting?
+        let name: String
+        var phase = AppPhase.starting
+        var stopRequestedDuringStart = false
+        /// Until its stream is closed macOS may refuse another one.
+        var holdsCapture = true
+        var elapsedSeconds = 0
+        var lastTickAt: Date?
+        var keepRequestedAt: Date?
+        var silenceDeadline: Date?
+        var captureWarning: String?
+        var notifiedProblems: Set<CaptureProblem.Kind> = []
+        var currentProblem: CaptureProblem.Kind?
+        /// Dismissed by the user; shown again only if it clears and comes back.
+        var dismissedProblem: CaptureProblem.Kind?
+        var isRestarting = false
+        /// The stream died while no restart could be launched for it yet.
+        var unhandledStreamError: Error?
+
+        init(
+            recorder: any AudioRecording,
+            session: RecordingSession,
+            meeting: DetectedMeeting?,
+            name: String
+        ) {
+            self.recorder = recorder
+            self.session = session
+            self.meeting = meeting
+            self.name = name
+        }
+
+        /// Recording, or about to: false once it is on its way to stop.
+        var isCapturing: Bool {
+            phase == .recording || (phase == .starting && !stopRequestedDuringStart)
+        }
+    }
+
+    /// A meeting whose capture could not start next to another recording.
+    private struct WaitingMeeting {
+        let meeting: DetectedMeeting
+        let trigger: RecordingTriggerKind
+        let audioMode: RecordingAudioMode
+    }
+
+    /// Folders of every recording started by this process. Launch recovery reads
+    /// it from its own queue and must never touch them.
+    private final class StartedRecordings: Sendable {
+        private let storage = Mutex<Set<String>>([])
+        var paths: Set<String> { storage.withLock { $0 } }
+        func insert(_ session: RecordingSession) {
+            let path = session.assetDir.standardizedFileURL.path
+            storage.withLock { _ = $0.insert(path) }
+        }
+    }
+
     let state: AppState
     let notifier: Notifier
     let detector: MeetingDetector
-    private var recorder: (any AudioRecording)?
-    private var session: RecordingSession?
+    /// Oldest first.
+    private var active: [ActiveRecording] = []
+    private var waiting: [String: WaitingMeeting] = [:]
+    private let startedRecordings = StartedRecordings()
+    private var isTerminating = false
+    private var startError: String?
     private var detectedMeetings: [String: DetectedMeeting] = [:]
     private var settings: Settings
     private var elapsedTimer: Timer?
@@ -36,17 +104,11 @@ final class RecordingCoordinator: ObservableObject {
     private var automaticRetryCounts: [String: Int] = [:]
     private var sleepActivity: NSObjectProtocol?
     private var hotKey: HotKey?
-    private var stopRequestedDuringStart = false
     private let recorderFactory: () -> any AudioRecording
     private let mixer: (RecordingSession) async throws -> Void
     private let backgroundWork: RecordingBackgroundWorkController
     private let silenceAutoStopInterval: TimeInterval
     private let captureRestartDelays: [TimeInterval]
-    private var keepRecordingRequestedAt: Date?
-    private var notifiedCaptureProblems: Set<CaptureProblem.Kind> = []
-    private var currentCaptureProblem: CaptureProblem.Kind?
-    /// Dismissed by the user; shown again only if it clears and comes back.
-    private var dismissedCaptureProblem: CaptureProblem.Kind?
     private var scannedRecordings: [RecordingRecord]?
     /// Serializes library scans, retention, and launch recovery off the main thread.
     private let libraryQueue = DispatchQueue(label: "meetscribe.library", qos: .utility)
@@ -61,7 +123,7 @@ final class RecordingCoordinator: ObservableObject {
 
     init(
         state: AppState,
-        settings: Settings = Settings(),
+        settings: Settings,
         notifier: Notifier = Notifier(),
         detector: MeetingDetector? = nil,
         recorderFactory: @escaping () -> any AudioRecording = { AudioRecorder() },
@@ -103,10 +165,9 @@ final class RecordingCoordinator: ObservableObject {
         }
         notifier.onRecordAction = { [weak self] bundleID, audioMode in
             Task { @MainActor in
-                guard let self,
-                      let bundleID,
-                      let meeting = self.detectedMeetings[bundleID]
-                else {
+                guard let self, let bundleID else { return }
+                guard let meeting = self.detectedMeetings[bundleID] else {
+                    self.reportNotRecorded(self.displayName(bundleID: bundleID))
                     return
                 }
                 await self.startRecording(
@@ -122,47 +183,10 @@ final class RecordingCoordinator: ObservableObject {
             Task { @MainActor in self?.retryTranscription(note: note) }
         }
         self.detector.onMeetingStart = { [weak self] meeting in
-            Task { @MainActor in
-                guard let self else { return }
-                self.detectedMeetings[meeting.bundleID] = meeting
-                guard case .idle = self.state.phase else { return }
-                let policy = self.settings.meetingRules
-                    .first { $0.bundleID == meeting.bundleID }?.policy ?? .ignore
-                guard policy != .ignore else { return }
-                switch policy {
-                case .ignore:
-                    break
-                case .ask:
-                    if !self.state.pendingMeetingPrompts.contains(meeting) {
-                        self.state.pendingMeetingPrompts.append(meeting)
-                    }
-                    self.notifier.notify(
-                        title: "Meeting detected: \(meeting.appName)",
-                        body: "Choose which audio sources to record.",
-                        category: "MEETING_START",
-                        userInfo: ["meetingBundleID": meeting.bundleID])
-                case .automatic:
-                    self.notifier.notify(
-                        title: "Meeting detected: \(meeting.appName)",
-                        body: "Starting automatic recording.",
-                        category: "INFO")
-                    await self.startRecording(trigger: .meetingAutomatic, meeting: meeting)
-                }
-            }
+            Task { @MainActor in await self?.meetingStarted(meeting) }
         }
         self.detector.onMeetingEnd = { [weak self] meeting in
-            Task { @MainActor in
-                guard let self else { return }
-                self.detectedMeetings.removeValue(forKey: meeting.bundleID)
-                self.state.pendingMeetingPrompts.removeAll { $0.bundleID == meeting.bundleID }
-                guard self.session?.sourceBundleID == meeting.bundleID,
-                      self.state.phase == .starting || self.state.phase == .recording
-                else { return }
-                self.notifier.notify(title: "Meeting ended",
-                                     body: "Recording stopped  -  transcribing in background.",
-                                     category: "INFO")
-                await self.stopRecording()
-            }
+            Task { @MainActor in await self?.meetingEnded(meeting) }
         }
         if enableSystemIntegrations {
             self.detector.startPolling()
@@ -170,9 +194,8 @@ final class RecordingCoordinator: ObservableObject {
                 Task { @MainActor in
                     guard let self else { return }
                     switch self.state.phase {
-                    case .idle: await self.startRecording(trigger: .hotKey)
+                    case .idle, .stopping: await self.startRecording(trigger: .hotKey)
                     case .starting, .recording: await self.stopRecording()
-                    case .stopping: break
                     }
                 }
             }
@@ -240,21 +263,125 @@ final class RecordingCoordinator: ObservableObject {
         }
     }
 
+    // MARK: Meetings
+
+    private func rule(for bundleID: String) -> MeetingRule? {
+        settings.meetingRules.first { $0.bundleID == bundleID }
+    }
+
+    private func displayName(bundleID: String) -> String {
+        rule(for: bundleID)?.displayName
+            ?? detectedMeetings[bundleID]?.appName.capitalized
+            ?? bundleID
+    }
+
+    private func isCapturing(_ bundleID: String) -> Bool {
+        active.contains { $0.isCapturing && $0.meeting?.bundleID == bundleID }
+    }
+
+    /// The app's rule decides, whatever else is being recorded or closed.
+    private func meetingStarted(_ meeting: DetectedMeeting) async {
+        detectedMeetings[meeting.bundleID] = meeting
+        guard !isCapturing(meeting.bundleID) else { return }
+        let name = displayName(bundleID: meeting.bundleID)
+        let policy = rule(for: meeting.bundleID)?.policy ?? .ignore
+        if isTerminating, policy != .ignore {
+            notifier.notify(
+                title: "\(name) is not being recorded",
+                body: "MeetScribe is closing. Open it again to record this meeting.",
+                category: "INFO")
+            return
+        }
+        switch policy {
+        case .ignore:
+            break
+        case .ask:
+            offer(
+                meeting,
+                title: "Meeting detected: \(name)",
+                body: "Choose which audio sources to record."
+                    + (active.contains(where: \.isCapturing)
+                        ? " The current recording continues." : ""))
+        case .automatic:
+            notifier.notify(
+                title: "Meeting detected: \(name)",
+                body: "Starting automatic recording.",
+                category: "INFO")
+            await startRecording(trigger: .meetingAutomatic, meeting: meeting)
+        }
+    }
+
+    private func meetingEnded(_ meeting: DetectedMeeting) async {
+        let name = displayName(bundleID: meeting.bundleID)
+        detectedMeetings.removeValue(forKey: meeting.bundleID)
+        state.pendingMeetingPrompts.removeAll { $0.bundleID == meeting.bundleID }
+        if waiting.removeValue(forKey: meeting.bundleID) != nil { reportNotRecorded(name) }
+        for recording in active
+        where recording.isCapturing && recording.meeting?.bundleID == meeting.bundleID {
+            notifier.notify(
+                title: "Meeting ended: \(name)",
+                body: "Recording stopped  -  transcribing in background.",
+                category: "INFO")
+            await stop(recording)
+        }
+    }
+
+    /// Asks with the record actions, and keeps the meeting in the menu until it
+    /// ends or is recorded.
+    private func offer(_ meeting: DetectedMeeting, title: String, body: String) {
+        addPrompt(meeting)
+        notifier.notify(
+            title: title,
+            body: body,
+            category: "MEETING_START",
+            userInfo: ["meetingBundleID": meeting.bundleID])
+    }
+
+    private func addPrompt(_ meeting: DetectedMeeting) {
+        guard !state.pendingMeetingPrompts.contains(meeting) else { return }
+        state.pendingMeetingPrompts.append(meeting)
+    }
+
+    private func reportNotRecorded(_ name: String) {
+        let message = "\(name) was not recorded: the meeting ended before its recording could start."
+        appendError(message)
+        notifier.notify(title: "Meeting not recorded", body: message, category: "INFO")
+    }
+
+    private func appendError(_ message: String) {
+        guard state.lastError?.contains(message) != true else { return }
+        state.lastError = [state.lastError, message].compactMap { $0 }.joined(separator: " ")
+    }
+
+    /// The meeting of a recording that stopped on its own, if it is still on.
+    private func stillOn(_ recording: ActiveRecording) -> DetectedMeeting? {
+        guard let meeting = recording.meeting,
+              detectedMeetings[meeting.bundleID] != nil,
+              !isCapturing(meeting.bundleID)
+        else { return nil }
+        return meeting
+    }
+
+    // MARK: Start
+
     func startRecording(
         trigger: RecordingTriggerKind = .manual,
         meeting: DetectedMeeting? = nil,
         audioMode: RecordingAudioMode? = nil
     ) async {
-        guard case .idle = state.phase else { return }
+        guard !isTerminating else { return }
         let selectedAudioMode = audioMode ?? settings.recordingAudioMode
         let associatedMeeting = meeting ?? inferredMeeting(for: trigger)
         if let associatedMeeting {
+            guard !isCapturing(associatedMeeting.bundleID) else { return }
+            waiting.removeValue(forKey: associatedMeeting.bundleID)
             state.pendingMeetingPrompts.removeAll {
                 $0.bundleID == associatedMeeting.bundleID
             }
+        } else {
+            // It captures all computer audio; a second one would add nothing.
+            guard !active.contains(where: { $0.phase != .stopping }) else { return }
         }
-        state.phase = .starting
-        stopRequestedDuringStart = false
         let s = RecordingSession(
             root: settings.outputFolder,
             start: Date(),
@@ -262,33 +389,146 @@ final class RecordingCoordinator: ObservableObject {
             bundleID: associatedMeeting?.bundleID,
             trigger: trigger)
         let r = recorderFactory()
-        recorder = r
-        session = s
-        r.onStreamDied = { [weak self, weak r] error in
+        let recording = ActiveRecording(
+            recorder: r,
+            session: s,
+            meeting: associatedMeeting,
+            name: associatedMeeting.map { displayName(bundleID: $0.bundleID) } ?? "manual recording")
+        startedRecordings.insert(s)
+        active.append(recording)
+        syncState()
+        r.onStreamDied = { [weak self, weak recording] error in
             Task { @MainActor in
-                guard let self, let r, case .recording = self.state.phase, self.recorder === r else { return }
-                await self.restartCapture(r, session: s, after: error)
+                guard let self, let recording else { return }
+                await self.restartCapture(recording, after: error)
             }
         }
         do {
+            // Takes the folder name before another recording can choose it.
+            try s.createFolder()
             try await r.start(
                 session: s,
                 targetBundleID: associatedMeeting?.bundleID,
                 audioMode: selectedAudioMode)
-            state.phase = .recording
-            if stopRequestedDuringStart {
-                await stopRecording()
+        } catch {
+            active.removeAll { $0 === recording }
+            syncState()
+            s.removeAssetDirectoryIfEmpty()
+            reportStartFailure(
+                error, recording: recording, trigger: trigger, audioMode: selectedAudioMode)
+            // Nothing is left whose stop would start them.
+            if !active.contains(where: \.holdsCapture) { startWaitingMeetings() }
+            return
+        }
+        recording.phase = .recording
+        syncState()
+        if recording.stopRequestedDuringStart {
+            await stop(recording)
+            return
+        }
+        if let startError, let current = state.lastError {
+            let rest = current.replacingOccurrences(of: startError, with: "")
+                .trimmingCharacters(in: .whitespaces)
+            state.lastError = rest.isEmpty ? nil : rest
+        }
+        startError = nil
+        if let warning = r.sourceWarning { appendError(warning) }
+        state.showPermissionHelp = false
+        notifier.notify(title: "Recording started: \(recording.name)",
+                        body: r.sourceWarning
+                            ?? recordingStartedMessage(
+                                meeting: associatedMeeting,
+                                audioMode: selectedAudioMode),
+                        category: "INFO",
+                        userInfo: ["recording": s.basename])
+        if let error = recording.unhandledStreamError {
+            await restartCapture(recording, after: error)
+        }
+    }
+
+    private func reportStartFailure(
+        _ error: Error,
+        recording: ActiveRecording,
+        trigger: RecordingTriggerKind,
+        audioMode: RecordingAudioMode
+    ) {
+        let reason = error.localizedDescription
+        if let meeting = stillOn(recording), !recording.stopRequestedDuringStart {
+            if active.contains(where: \.holdsCapture) {
+                waiting[meeting.bundleID] = WaitingMeeting(
+                    meeting: meeting, trigger: trigger, audioMode: audioMode)
+                addPrompt(meeting)
+                notifier.notify(
+                    title: "\(recording.name) is not being recorded yet",
+                    body: "Its recording starts when the current one stops. (\(reason))",
+                    category: "INFO")
                 return
             }
-            state.elapsedSeconds = 0
-            state.silenceAutoStopDeadline = nil
-            keepRecordingRequestedAt = nil
-            notifiedCaptureProblems = []
-            currentCaptureProblem = nil
-            dismissedCaptureProblem = nil
-            state.captureWarning = nil
-            state.lastError = r.sourceWarning
-            state.showPermissionHelp = false
+            offer(
+                meeting,
+                title: "\(recording.name) is not being recorded",
+                body: "The recording could not start: \(reason)")
+        } else {
+            notifier.notify(title: "Recording failed to start: \(recording.name)",
+                            body: reason, category: "INFO")
+        }
+        let message = "Could not start recording: \(reason)"
+        startError = message
+        state.lastError = message
+        // SCShareableContent fails without the Screen Recording grant; surface
+        // a deep link to the right Privacy pane instead of a dead-end error.
+        state.showPermissionHelp = (error as NSError).domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain"
+            || reason.localizedCaseInsensitiveContains("permission")
+            || reason.contains("No display found")
+    }
+
+    /// The capture that kept these meetings out is gone.
+    private func startWaitingMeetings() {
+        let meetings = waiting.values.sorted { $0.meeting.bundleID < $1.meeting.bundleID }
+        waiting = [:]
+        for item in meetings {
+            Task {
+                guard detectedMeetings[item.meeting.bundleID] != nil else {
+                    // It ended between the stop and this turn.
+                    reportNotRecorded(displayName(bundleID: item.meeting.bundleID))
+                    return
+                }
+                await startRecording(
+                    trigger: item.trigger, meeting: item.meeting, audioMode: item.audioMode)
+            }
+        }
+    }
+
+    /// Publishes what the menu shows and keeps the timer and the sleep
+    /// assertion running only while something is being recorded.
+    private func syncState() {
+        let phase: AppPhase = if active.contains(where: { $0.phase == .recording }) {
+            .recording
+        } else if active.contains(where: { $0.phase == .starting }) {
+            .starting
+        } else {
+            active.isEmpty ? .idle : .stopping
+        }
+        if state.phase != phase { state.phase = phase }
+        let recordings = active.map {
+            RecordingStatus(
+                id: $0.session.id,
+                name: $0.name,
+                phase: $0.phase,
+                elapsedSeconds: $0.elapsedSeconds)
+        }
+        if state.activeRecordings != recordings { state.activeRecordings = recordings }
+        let deadline = active.compactMap(\.silenceDeadline).min()
+        if state.silenceAutoStopDeadline != deadline { state.silenceAutoStopDeadline = deadline }
+        let warnings = active.compactMap { recording in
+            recording.captureWarning.map {
+                active.count > 1 ? "\(recording.name): \($0)" : $0
+            }
+        }
+        let warning = warnings.isEmpty ? nil : warnings.joined(separator: " ")
+        if state.captureWarning != warning { state.captureWarning = warning }
+
+        if phase == .recording, elapsedTimer == nil {
             // .common mode: keep ticking while the menu is open (menu tracking pauses default-mode timers)
             let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
                 Task { @MainActor in
@@ -300,27 +540,13 @@ final class RecordingCoordinator: ObservableObject {
             sleepActivity = ProcessInfo.processInfo.beginActivity(
                 options: [.idleSystemSleepDisabled],
                 reason: "MeetScribe is recording a meeting")
-            notifier.notify(title: "Recording started",
-                            body: r.sourceWarning
-                                ?? recordingStartedMessage(
-                                    meeting: associatedMeeting,
-                                    audioMode: selectedAudioMode),
-                            category: "INFO",
-                            userInfo: ["recording": s.basename])
-        } catch {
-            recorder = nil
-            session = nil
-            stopRequestedDuringStart = false
-            state.phase = .idle
-            s.removeAssetDirectoryIfEmpty()
-            state.lastError = "Could not start recording: \(error.localizedDescription)"
-            // SCShareableContent fails without the Screen Recording grant; surface
-            // a deep link to the right Privacy pane instead of a dead-end error.
-            state.showPermissionHelp = (error as NSError).domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain"
-                || error.localizedDescription.localizedCaseInsensitiveContains("permission")
-                || error.localizedDescription.contains("No display found")
-            notifier.notify(title: "Recording failed to start",
-                            body: error.localizedDescription, category: "INFO")
+        } else if phase != .recording, let timer = elapsedTimer {
+            timer.invalidate()
+            elapsedTimer = nil
+            if let activity = sleepActivity {
+                ProcessInfo.processInfo.endActivity(activity)
+                sleepActivity = nil
+            }
         }
     }
 
@@ -340,46 +566,63 @@ final class RecordingCoordinator: ObservableObject {
     /// hiccup). Try a fresh stream that keeps writing to the same tracks; the
     /// gap is filled with silence. Give up after a bounded number of attempts,
     /// then finalize what was captured and transcribe it.
-    private func restartCapture(
-        _ r: any AudioRecording,
-        session s: RecordingSession,
-        after error: Error
-    ) async {
+    private func restartCapture(_ recording: ActiveRecording, after error: Error) async {
+        guard recording.phase == .recording, !recording.isRestarting else {
+            // Still starting, or a restart is under way: that code handles it.
+            recording.unhandledStreamError = error
+            return
+        }
+        recording.isRestarting = true
+        defer { recording.isRestarting = false }
         var lastError = error
         for delay in captureRestartDelays {
             if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
-            guard state.phase == .recording, recorder === r else { return }
+            guard recording.phase == .recording else { return }
+            recording.unhandledStreamError = nil
             do {
-                try await r.restart()
+                try await recording.recorder.restart()
+                // Stopped meanwhile: there is nothing left to resume.
+                guard recording.phase == .recording else { return }
+                if let error = recording.unhandledStreamError {
+                    lastError = error
+                    continue
+                }
                 notifier.notify(
-                    title: "Recording resumed",
+                    title: "Recording resumed: \(recording.name)",
                     body: "Audio capture was interrupted and restarted. "
                         + "The gap is kept as silence.",
                     category: "INFO",
-                    userInfo: ["recording": s.basename])
+                    userInfo: ["recording": recording.session.basename])
                 return
             } catch {
                 lastError = error
             }
         }
-        guard state.phase == .recording, recorder === r else { return }
+        guard recording.phase == .recording else { return }
         notifier.notify(
-            title: "Recording interrupted",
+            title: "Recording interrupted: \(recording.name)",
             body: "Capture could not be restarted. Audio saved up to this point "
                 + "is being transcribed.",
             category: "INFO",
-            userInfo: ["recording": s.basename])
-        await stopRecording()
-        let message = "Recording interrupted and could not be restarted: "
-            + lastError.localizedDescription
-        state.lastError = [state.lastError, message].compactMap { $0 }.joined(separator: " ")
+            userInfo: ["recording": recording.session.basename])
+        await stop(recording)
+        appendError("Recording interrupted and could not be restarted: "
+            + lastError.localizedDescription)
+        if let meeting = stillOn(recording) {
+            offer(
+                meeting,
+                title: "\(recording.name) is not being recorded",
+                body: "The recording was interrupted and the meeting is still on. Record it again?")
+        }
     }
 
     /// "Keep recording" from the silence warning: treat now as activity.
     func keepRecording(at now: Date = Date()) {
-        guard state.phase == .recording else { return }
-        keepRecordingRequestedAt = now
-        state.silenceAutoStopDeadline = nil
+        for recording in active where recording.phase == .recording {
+            recording.keepRequestedAt = now
+            recording.silenceDeadline = nil
+        }
+        syncState()
     }
 
     static func captureProblem(
@@ -420,134 +663,181 @@ final class RecordingCoordinator: ObservableObject {
         return nil
     }
 
-    private func surfaceCaptureProblems(
-        _ recorder: any AudioRecording,
-        session: RecordingSession,
-        now: Date
-    ) {
+    private func surfaceCaptureProblems(_ recording: ActiveRecording, now: Date) {
         guard let problem = Self.captureProblem(
-            health: recorder.captureHealth,
-            recordingStart: session.start,
+            health: recording.recorder.captureHealth,
+            recordingStart: recording.session.start,
             now: now,
             // Meeting-linked recordings already warn and stop on silence.
-            warnsWhenSilent: session.sourceBundleID == nil)
+            warnsWhenSilent: recording.meeting == nil)
         else {
-            if state.captureWarning != nil { state.captureWarning = nil }
-            dismissedCaptureProblem = nil
+            recording.captureWarning = nil
+            recording.dismissedProblem = nil
             return
         }
-        let warning = dismissedCaptureProblem == problem.kind ? nil : problem.message
-        if state.captureWarning != warning { state.captureWarning = warning }
-        currentCaptureProblem = problem.kind
+        recording.captureWarning = recording.dismissedProblem == problem.kind ? nil : problem.message
+        recording.currentProblem = problem.kind
         // One notification per kind per recording; the menu keeps showing it.
-        if notifiedCaptureProblems.insert(problem.kind).inserted {
+        if recording.notifiedProblems.insert(problem.kind).inserted {
             notifier.notify(
-                title: "Recording problem",
+                title: "Recording problem: \(recording.name)",
                 body: problem.message,
                 category: "INFO",
-                userInfo: ["recording": session.basename])
+                userInfo: ["recording": recording.session.basename])
         }
     }
 
     func dismissCaptureWarning() {
-        dismissedCaptureProblem = currentCaptureProblem
-        state.captureWarning = nil
+        for recording in active where recording.captureWarning != nil {
+            recording.dismissedProblem = recording.currentProblem
+            recording.captureWarning = nil
+        }
+        syncState()
     }
 
     func handleRecordingTimerTick(at now: Date) async {
-        guard state.phase == .recording,
-              let recorder,
-              let session
-        else {
-            return
-        }
-        state.elapsedSeconds = Int(now.timeIntervalSince(session.start))
-        surfaceCaptureProblems(recorder, session: session, now: now)
-        guard session.sourceBundleID != nil else { return }
-        // Your own voice counts: a meeting where only you are talking is not over.
-        let lastActivity = [
-            recorder.lastMeetingAudioActivityAt,
-            recorder.captureHealth.lastMicrophoneActivityAt,
-            keepRecordingRequestedAt,
-            session.start,
-        ].compactMap { $0 }.max() ?? session.start
-        let silence = now.timeIntervalSince(lastActivity)
-        guard silence >= silenceAutoStopInterval else {
-            let warnAt = silenceAutoStopInterval - Self.silenceWarningLeadTime
-            if warnAt > 0, silence >= warnAt {
-                let deadline = lastActivity.addingTimeInterval(silenceAutoStopInterval)
-                if state.silenceAutoStopDeadline != deadline {
-                    state.silenceAutoStopDeadline = deadline
-                    notifier.notify(
-                        title: "Still recording?",
-                        body: "No meeting audio for \(Int(silence / 60)) minutes. "
-                            + "Recording stops in \(Int(Self.silenceWarningLeadTime)) seconds.",
-                        category: Notifier.stillRecordingCategory,
-                        userInfo: ["recording": session.basename])
-                }
-            } else {
-                state.silenceAutoStopDeadline = nil
+        var silent: [ActiveRecording] = []
+        for recording in active where recording.phase == .recording {
+            // The timer does not fire while the Mac sleeps, and those minutes are
+            // not silence of the meeting.
+            if let last = recording.lastTickAt, now.timeIntervalSince(last) > Self.sleepGap {
+                recording.keepRequestedAt = now
             }
-            return
+            recording.lastTickAt = now
+            recording.elapsedSeconds = Int(now.timeIntervalSince(recording.session.start))
+            surfaceCaptureProblems(recording, now: now)
+            if hasGoneSilent(recording, now: now) { silent.append(recording) }
         }
-        await stopRecording()
-        notifier.notify(
-            title: "Meeting appears to have ended",
-            body: "No meeting audio for "
-                + "\(Self.meetingSilenceAutoStopMinutes) minutes. Recording stopped.",
-            category: "INFO")
+        syncState()
+        // Together: saving one can take minutes and must not keep another listening.
+        let stops = silent.map { recording in Task { await stopSilent(recording) } }
+        for stop in stops { await stop.value }
     }
 
+    private func stopSilent(_ recording: ActiveRecording) async {
+        guard recording.phase == .recording else { return }
+        await stop(recording)
+        let body = "No meeting audio for \(Self.meetingSilenceAutoStopMinutes) minutes. "
+            + "Recording stopped."
+        if let meeting = stillOn(recording) {
+            offer(
+                meeting,
+                title: "Recording stopped: \(recording.name)",
+                body: body + " If the meeting goes on, record it again.")
+        } else {
+            notifier.notify(
+                title: "Meeting appears to have ended: \(recording.name)",
+                body: body,
+                category: "INFO")
+        }
+    }
+
+    /// Warns a minute ahead; true when the meeting has been silent for too long.
+    private func hasGoneSilent(_ recording: ActiveRecording, now: Date) -> Bool {
+        guard recording.meeting != nil else { return false }
+        let start = recording.session.start
+        // Your own voice counts: a meeting where only you are talking is not over.
+        let lastActivity = [
+            recording.recorder.lastMeetingAudioActivityAt,
+            recording.recorder.captureHealth.lastMicrophoneActivityAt,
+            recording.keepRequestedAt,
+        ].compactMap { $0 }.reduce(start, max)
+        let silence = now.timeIntervalSince(lastActivity)
+        guard silence < silenceAutoStopInterval else { return true }
+        let warnAt = silenceAutoStopInterval - Self.silenceWarningLeadTime
+        guard warnAt > 0, silence >= warnAt else {
+            recording.silenceDeadline = nil
+            return false
+        }
+        let deadline = lastActivity.addingTimeInterval(silenceAutoStopInterval)
+        if recording.silenceDeadline != deadline {
+            recording.silenceDeadline = deadline
+            notifier.notify(
+                title: "Still recording \(recording.name)?",
+                body: "No meeting audio for \(Int(silence / 60)) minutes. "
+                    + "Recording stops in \(Int(Self.silenceWarningLeadTime)) seconds.",
+                category: Notifier.stillRecordingCategory,
+                userInfo: ["recording": recording.session.basename])
+        }
+        return false
+    }
+
+    // MARK: Stop
+
+    /// Stops everything being recorded: after "stop", nothing listens.
     func stopRecording() async {
-        if case .starting = state.phase {
-            stopRequestedDuringStart = true
+        for item in waiting.values {
+            notifier.notify(
+                title: "\(displayName(bundleID: item.meeting.bundleID)) is not being recorded",
+                body: "You stopped recording. The menu can still record it.",
+                category: "INFO")
+        }
+        waiting = [:]
+        let stops = active.map { recording in Task { await stop(recording) } }
+        for stop in stops { await stop.value }
+    }
+
+    func stopRecording(id: UUID) async {
+        guard let recording = active.first(where: { $0.session.id == id }) else { return }
+        await stop(recording)
+    }
+
+    private func stop(_ recording: ActiveRecording) async {
+        if recording.phase == .starting {
+            recording.stopRequestedDuringStart = true
             return
         }
-        guard case .recording = state.phase, let r = recorder, let s = session else { return }
-        state.phase = .stopping
-        state.silenceAutoStopDeadline = nil
-        state.captureWarning = nil
-        keepRecordingRequestedAt = nil
-        elapsedTimer?.invalidate()
-        elapsedTimer = nil
-        if let activity = sleepActivity {
-            ProcessInfo.processInfo.endActivity(activity)
-            sleepActivity = nil
-        }
+        guard recording.phase == .recording else { return }
+        let r = recording.recorder
+        let s = recording.session
+        recording.phase = .stopping
+        recording.silenceDeadline = nil
+        recording.captureWarning = nil
+        syncState()
+        var stopError: Error?
+        do { try await r.stop() } catch { stopError = error }
+        recording.holdsCapture = false
+        startWaitingMeetings()
         do {
-            try await r.stop()
-            if let warning = r.sourceWarning { state.lastError = warning }
+            try await r.finishFiles()
+            if let stopError {
+                // The tracks are closed and converted: an unclean stop of the
+                // stream is no reason to leave them without a transcript.
+                guard s.hasReadableAudio else { throw stopError }
+                appendError("Audio capture of \(recording.name) did not stop cleanly "
+                    + "(\(stopError.localizedDescription)); its audio was saved.")
+            }
+            if let warning = r.sourceWarning { appendError(warning) }
             // The combined file is only for playback; transcription reads the
             // separate tracks, so a mix failure must not block it.
             do {
                 try await mixer(s)
             } catch {
-                let warning = "Could not create the combined audio file "
-                    + "(\(error.localizedDescription)); transcribing the separate tracks."
-                state.lastError = [state.lastError, warning].compactMap { $0 }
-                    .joined(separator: " ")
+                appendError("Could not create the combined audio file "
+                    + "(\(error.localizedDescription)); transcribing the separate tracks.")
             }
             try RecordingManifestStore.update(at: s.manifestURL) { manifest in
                 manifest.endedAt = Date()
                 manifest.lifecycle = .recorded
             }
-            notifier.notify(title: "Recording saved",
+            notifier.notify(title: "Recording saved: \(recording.name)",
                             body: "Transcribing in background…",
                             category: "INFO", userInfo: ["notePath": s.noteURL.path])
             transcribeInBackground(session: s)
         } catch {
-            state.lastError = RecordingBackgroundWorkController.failureDescription(
+            appendError(RecordingBackgroundWorkController.failureDescription(
                 error,
                 session: s,
                 endedAt: Date(),
-                stage: .capture)
-            notifier.notify(title: "Recording failed", body: "Audio may be recoverable in Recent recordings.",
+                stage: .capture))
+            notifier.notify(title: "Recording failed: \(recording.name)",
+                            body: "Audio may be recoverable in Recent recordings.",
                             category: "TRANSCRIBE_FAILED", userInfo: ["notePath": s.noteURL.path])
         }
-        recorder = nil
-        session = nil
-        stopRequestedDuringStart = false
-        state.phase = .idle
+        active.removeAll { $0 === recording }
+        // Stopped by hand: the menu can record the rest of the meeting.
+        if let meeting = stillOn(recording) { addPrompt(meeting) }
+        syncState()
         refreshRecent()
     }
 
@@ -557,9 +847,7 @@ final class RecordingCoordinator: ObservableObject {
         switch trigger {
         case .manual, .hotKey:
             let eligibleMeetings = detectedMeetings.values.filter { meeting in
-                settings.meetingRules
-                    .first { $0.bundleID == meeting.bundleID }?
-                    .policy != .ignore
+                rule(for: meeting.bundleID)?.policy != .ignore && !isCapturing(meeting.bundleID)
             }
             guard eligibleMeetings.count == 1 else { return nil }
             return eligibleMeetings.first
@@ -641,7 +929,7 @@ final class RecordingCoordinator: ObservableObject {
         // A job that finished during the scan was seen with its old manifest,
         // so recordings busy before or after the scan are both skipped.
         var busy = busyBefore.union(backgroundWork.activeAssetPaths)
-        if let active = session?.assetDir.standardizedFileURL.path { busy.insert(active) }
+        busy.formUnion(active.map { $0.session.assetDir.standardizedFileURL.path })
         for note in RecordingLibrary.automaticProcessingRetries(records, excluding: busy) {
             let key = RecordingSession(existingNote: note).assetDir.standardizedFileURL.path
             let count = automaticRetryCounts[key, default: 0]
@@ -658,15 +946,32 @@ final class RecordingCoordinator: ObservableObject {
     /// the rest failed with a reason.
     func recoverInterruptedRecordings() async {
         let root = settings.outputFolder
-        let active = Set([session?.assetDir.standardizedFileURL.path].compactMap { $0 })
+        let started = startedRecordings
+        let processorID = TranscriptProcessorFactory.make(configuration: settings.agentConfiguration)?.id
         let outcome: RecordingRecovery.Outcome
         do {
             outcome = try await onLibraryQueue {
-                try RecordingRecovery.recover(root: root, excluding: active)
+                try RecordingRecovery.recover(root: root, excluding: started.paths, processorID: processorID)
             }
         } catch {
             state.lastError = "Could not recover recordings: \(error.localizedDescription)"
             return
+        }
+        for note in outcome.completed {
+            let recovered = RecordingSession(existingNote: note)
+            do {
+                try RetentionService.applyPostTranscription(
+                    session: recovered, configuration: settings.retentionConfiguration)
+            } catch {
+                appendError("Retention cleanup failed: \(error.localizedDescription)")
+            }
+            let manifest = RecordingManifestStore.loadIfPresent(from: recovered.manifestURL)
+            // An agent run that is still to be retried publishes its own result.
+            if settings.agentConfiguration.provider == .disabled
+                || manifest?.transcript?.processorID != nil
+            {
+                publishInBackground(session: recovered)
+            }
         }
         for note in outcome.queued {
             let recovered = RecordingSession(existingNote: note)
@@ -697,17 +1002,17 @@ final class RecordingCoordinator: ObservableObject {
         refreshRecent()
     }
 
-    var hasActiveRecording: Bool {
-        state.phase == .starting || state.phase == .recording || state.phase == .stopping
-    }
+    var hasActiveRecording: Bool { !active.isEmpty }
 
     /// System-initiated quit (logout, restart, update): close the capture
     /// files and convert them so the recording is complete. Transcription is
     /// resumed by launch recovery.
     func finishRecordingForTermination(timeout: TimeInterval = 30) async {
-        if state.phase == .starting || state.phase == .recording { await stopRecording() }
+        isTerminating = true
         let deadline = Date().addingTimeInterval(timeout)
-        while state.phase != .idle, Date() < deadline {
+        // Not awaited: a conversion that hangs must not outlive the deadline.
+        Task { await stopRecording() }
+        while hasActiveRecording, Date() < deadline {
             try? await Task.sleep(for: .milliseconds(100))
         }
     }
@@ -715,9 +1020,10 @@ final class RecordingCoordinator: ObservableObject {
     /// Quit path: stop a live recording, then wait for in-flight transcriptions
     /// (bounded courtesy wait) before terminating.
     func quitAfterPendingWork() async {
-        if state.phase == .starting || state.phase == .recording { await stopRecording() }
+        isTerminating = true
+        Task { await stopRecording() }
         let stopDeadline = Date().addingTimeInterval(30)
-        while state.phase != .idle, Date() < stopDeadline {
+        while hasActiveRecording, Date() < stopDeadline {
             try? await Task.sleep(for: .milliseconds(100))
         }
         let deadline = Date().addingTimeInterval(300)
@@ -736,10 +1042,9 @@ final class RecordingCoordinator: ObservableObject {
     /// The live capture files belong to the recorder until stop finalizes
     /// them; transcribing or trashing them early would lose audio.
     private func isRecordingInProgress(_ assetDirectory: URL) -> Bool {
-        guard state.phase != .idle,
-              let active = session,
-              active.assetDir.standardizedFileURL == assetDirectory.standardizedFileURL
-        else { return false }
+        guard active.contains(where: {
+            $0.session.assetDir.standardizedFileURL == assetDirectory.standardizedFileURL
+        }) else { return false }
         state.lastError = "This meeting is still being recorded. Stop the recording first."
         return true
     }
