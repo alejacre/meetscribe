@@ -152,6 +152,8 @@ struct GitRepositoryDestination: RecordingDestination {
     let displayName = "Git repository"
     let configuration: GitDestinationConfiguration
     let runner: DestinationCommandRunner
+    /// Publications share one worktree and index, so only one may run at a time.
+    private static let worktreeLock = NSLock()
 
     init(
         configuration: GitDestinationConfiguration,
@@ -180,6 +182,8 @@ struct GitRepositoryDestination: RecordingDestination {
     }
 
     func publish(_ package: RecordingExportPackage) throws {
+        Self.worktreeLock.lock()
+        defer { Self.worktreeLock.unlock() }
         try validateConnection()
         let managedRoot = try Self.validatedRelativePath(configuration.relativePath)
         let root = repositoryRoot
@@ -226,6 +230,8 @@ struct GitRepositoryDestination: RecordingDestination {
 
     private func ensureExistingChangesAreLimited(to allowedPaths: Set<String>) throws {
         let output = try git([
+            // Without this git escapes accented names and they never match ours.
+            "-c", "core.quotePath=false",
             "-C", repositoryRoot.path,
             "status", "--porcelain=v1", "--untracked-files=all",
         ])

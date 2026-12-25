@@ -421,6 +421,24 @@ final class RecordingDestinationTests: XCTestCase {
                 .contains("Add meeting \(session.basename)"))
     }
 
+    func testGitDestinationRetriesAnAccentedFolderLeftUncommitted() throws {
+        let root = try temporaryDirectory("git-accent")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (repository, _) = try initializedRepository(in: root)
+        let session = try populatedSession(
+            root: root.appendingPathComponent("recordings", isDirectory: true))
+        let destination = GitRepositoryDestination(configuration: GitDestinationConfiguration(
+            enabled: true,
+            repositoryPath: repository.path,
+            relativePath: "reunión",
+            includeAudio: false))
+        let package = try RecordingExportPackage(session: session, includeAudio: false)
+        // What a failed commit leaves behind: files copied, not committed.
+        try package.materialize(at: repository.appendingPathComponent("reunión"))
+
+        XCTAssertNoThrow(try destination.publish(package))
+    }
+
     func testGitDestinationRejectsUnrelatedWorkingTreeChanges() throws {
         let root = try temporaryDirectory("git-dirty")
         defer { try? FileManager.default.removeItem(at: root) }

@@ -36,6 +36,9 @@ The project follows semantic versioning once public releases begin.
 
 ### Fixed
 
+- Git exports run one at a time and accept accented file names left by a failed commit
+- A processing agent that never reads its input now hits the timeout instead of blocking the queue
+- One audio file that cannot be deleted no longer stops the recordings list from updating
 - Your own words are kept when the microphone joined them to an echo of the remote side; before, the whole sentence was dropped or the echo stayed in it
 - A transcript agent that edits the frontmatter or the metadata comment no longer fails the note: the original parts are restored
 - Notes whose topic the agent omits are named from its summary instead of the most frequent words of the conversation (`let-say`, `last-week`), and agent topics longer than three words are shortened to their first meaningful words instead of discarded

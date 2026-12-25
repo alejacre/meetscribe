@@ -170,9 +170,14 @@ enum Subprocess {
         try p.run()
         if let inPipe, let stdin {
             // try? on purpose: the child may exit before consuming stdin (EPIPE);
-            // the nonZeroExit check below reports the real failure.
-            try? inPipe.fileHandleForWriting.write(contentsOf: Data(stdin.utf8))
-            try? inPipe.fileHandleForWriting.close()
+            // the nonZeroExit check below reports the real failure. Off this thread:
+            // a child that never reads would block the write before the timeout starts.
+            let writer = inPipe.fileHandleForWriting
+            let input = Data(stdin.utf8)
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? writer.write(contentsOf: input)
+                try? writer.close()
+            }
         }
         if exited.wait(timeout: .now() + timeout) == .timedOut {
             signalProcessTree(p, SIGTERM)

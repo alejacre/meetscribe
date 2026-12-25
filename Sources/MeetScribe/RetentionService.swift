@@ -9,12 +9,15 @@ enum RetentionService {
         try removeExisting([session.micURL, session.systemURL])
     }
 
+    /// Applies the policies to every recording, then throws the first failure, so one
+    /// file that cannot be deleted does not stop the rest.
     static func applyAgePolicies(
         recordings: [RecordingRecord],
         configuration: RetentionConfiguration,
         destinationConfiguration: DestinationConfiguration = DestinationConfiguration(),
         now: Date = Date()
     ) throws {
+        var firstError: Error?
         for recording in recordings {
             guard let manifest = recording.manifest,
                   manifest.lifecycle == .ready
@@ -30,20 +33,29 @@ enum RetentionService {
                 manifest: manifest,
                 destinationConfiguration: destinationConfiguration)
             {
-                try removeExisting([
-                    session.mixURL,
-                    session.micURL,
-                    session.systemURL,
-                ])
+                do {
+                    try removeExisting([
+                        session.mixURL,
+                        session.micURL,
+                        session.systemURL,
+                    ])
+                } catch {
+                    firstError = firstError ?? error
+                }
             }
             if expired(
                 completedAt: completedAt,
                 afterDays: configuration.rawTranscriptRetentionDays,
                 now: now)
             {
-                try removeExisting([session.transcriptJSON])
+                do {
+                    try removeExisting([session.transcriptJSON])
+                } catch {
+                    firstError = firstError ?? error
+                }
             }
         }
+        if let firstError { throw firstError }
     }
 
     /// An export that includes audio and has not succeeded yet still needs the

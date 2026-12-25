@@ -810,15 +810,24 @@ final class RecordingCoordinator: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let recordings = try await self.onLibraryQueue {
+                let (recordings, retentionError) = try await self.onLibraryQueue {
                     let recordings = try RecordingLibrary.recordings(root: root, limit: nil)
-                    try RetentionService.applyAgePolicies(
-                        recordings: recordings,
-                        configuration: retention,
-                        destinationConfiguration: destinations)
-                    return recordings
+                    var retentionError: String?
+                    do {
+                        try RetentionService.applyAgePolicies(
+                            recordings: recordings,
+                            configuration: retention,
+                            destinationConfiguration: destinations)
+                    } catch {
+                        retentionError = "Retention cleanup failed: \(error.localizedDescription)"
+                    }
+                    return (recordings, retentionError)
                 }
                 guard generation == self.refreshGeneration else { return }
+                if let retentionError, self.state.lastError?.contains(retentionError) != true {
+                    self.state.lastError = [self.state.lastError, retentionError]
+                        .compactMap { $0 }.joined(separator: " ")
+                }
                 self.folderWatcher?.rearmIfNeeded()
                 guard recordings != self.scannedRecordings else { return }
                 self.scannedRecordings = recordings

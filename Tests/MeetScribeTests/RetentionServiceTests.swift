@@ -40,6 +40,30 @@ final class RetentionServiceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: session.manifestURL.path))
     }
 
+    func testAFileThatCannotBeDeletedDoesNotStopTheOtherPolicies() throws {
+        let root = try temporaryDirectory("retention-locked")
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let session = try populatedSession(
+            root: root,
+            completedAt: now.addingTimeInterval(-31 * 24 * 60 * 60))
+        let files = FileManager.default
+        try files.setAttributes([.immutable: true], ofItemAtPath: session.mixURL.path)
+        defer {
+            try? files.setAttributes([.immutable: false], ofItemAtPath: session.mixURL.path)
+            try? files.removeItem(at: root)
+        }
+
+        XCTAssertThrowsError(try RetentionService.applyAgePolicies(
+            recordings: try RecordingLibrary.recordings(root: root, limit: nil),
+            configuration: RetentionConfiguration(
+                audioRetentionDays: 30,
+                rawTranscriptRetentionDays: 30),
+            now: now))
+
+        XCTAssertTrue(files.fileExists(atPath: session.mixURL.path))
+        XCTAssertFalse(files.fileExists(atPath: session.transcriptJSON.path))
+    }
+
     func testAgePoliciesKeepAudioWhileAnAudioExportIsPending() throws {
         let root = try temporaryDirectory("retention-pending-export")
         defer { try? FileManager.default.removeItem(at: root) }

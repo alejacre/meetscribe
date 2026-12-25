@@ -41,6 +41,19 @@ final class SubprocessTests: XCTestCase {
         _ = try? Subprocess.run("/usr/bin/true", [], stdin: big, timeout: 30)
     }
 
+    func testTimeoutCoversAChildThatNeverReadsStdin() {
+        let big = String(repeating: "x", count: 1_000_000)
+        let started = Date()
+        XCTAssertThrowsError(
+            try Subprocess.run("/bin/sleep", ["20"], stdin: big, timeout: 0.5)
+        ) { error in
+            guard case SubprocessError.timeout = error else {
+                return XCTFail("wrong error: \(error)")
+            }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10)
+    }
+
     func testStdinIsDelivered() throws {
         let out = try Subprocess.run("/bin/cat", [], stdin: "piped input")
         XCTAssertEqual(out, "piped input")
