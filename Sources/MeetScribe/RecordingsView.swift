@@ -513,7 +513,7 @@ struct TranscriptDetailView: View {
                 header
                 if let manifestError = record.manifestError {
                     Label(
-                        "Recovery metadata could not be read: \(manifestError)",
+                        "This recording needs attention: \(manifestError)",
                         systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
                         .foregroundStyle(.orange)

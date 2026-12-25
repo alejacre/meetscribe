@@ -119,12 +119,21 @@ final class RecordingLibraryTests: XCTestCase {
             at: root.appendingPathComponent(".assets/2026-07-28-planning"),
             withIntermediateDirectories: true)
 
-        XCTAssertThrowsError(try RecordingLibrary.recordings(root: root)) { error in
-            guard case RecordingFinalizerError.conflictingTransactionState = error else {
-                return XCTFail("unexpected error: \(error)")
-            }
-        }
+        let healthy = try populatedSession(app: "chime")
+
+        let recordings = try RecordingLibrary.recordings(root: root, limit: nil)
+
+        XCTAssertEqual(recordings.count, 3, "one stuck rename must not hide the rest")
+        XCTAssertNil(recordings.first { $0.basename == healthy.basename }?.manifestError)
+        XCTAssertNotNil(recordings.first { $0.basename == session.basename }?.manifestError)
+        XCTAssertNoThrow(try RecordingFinalizer.move(healthy, toTopicSlug: "budget"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: journal.path))
+    }
+
+    func testUnreadableRenameRecordDoesNotHideTheLibrary() throws {
+        _ = try populatedSession(app: "zoom")
+        try Data("{".utf8).write(to: root.appendingPathComponent(".assets/.meetscribe-move-x.json"))
+        XCTAssertEqual(try RecordingLibrary.recordings(root: root, limit: nil).count, 1)
     }
 
     func testLibraryIsolatesCorruptManifestAndKeepsHealthyRecordings() throws {

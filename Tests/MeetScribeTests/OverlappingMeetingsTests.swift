@@ -358,6 +358,81 @@ final class OverlappingMeetingsTests: XCTestCase {
         await app.coordinator.stopRecording()
     }
 
+    func testRecordingThatCouldNotStartIsTriedAgainWhileTheMeetingIsOn() async throws {
+        let app = try makeApp()
+        app.failsToStart = { _ in app.recorders.count < 3 }
+        app.detector.onMeetingStart?(zoom)
+
+        try await wait { app.isRecording(self.zoom) }
+
+        XCTAssertEqual(app.recorders.count, 3)
+        XCTAssertTrue(app.wasTold("Zoom", saying: "Trying again"))
+        XCTAssertNil(app.state.lastError)
+        XCTAssertTrue(app.state.pendingMeetingPrompts.isEmpty)
+        await app.coordinator.stopRecording()
+    }
+
+    func testStartIsNotTriedForeverNorAfterTheMeetingOrAStop() async throws {
+        for ending in ["none", "meeting", "stop"] {
+            let app = try makeApp()
+            app.failsToStart = { _ in true }
+            app.detector.onMeetingStart?(zoom)
+            try await wait { app.wasTold("Zoom", saying: "Trying again") }
+            if ending == "meeting" { app.detector.onMeetingEnd?(zoom) }
+            if ending == "stop" { await app.coordinator.stopRecording() }
+            try await Task.sleep(for: .milliseconds(250))
+            XCTAssertLessThanOrEqual(app.recorders.count, ending == "none" ? 3 : 2, ending)
+            if ending == "none" { XCTAssertEqual(app.recorders.count, 3) }
+        }
+    }
+
+    func testMissingPermissionIsNotAskedForAgainAndAgain() async throws {
+        let app = try makeApp()
+        app.startError = NSError(domain: "com.apple.ScreenCaptureKit.SCStreamErrorDomain", code: -3801)
+        app.failsToStart = { _ in true }
+        app.detector.onMeetingStart?(zoom)
+        try await wait { app.state.showPermissionHelp }
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(app.recorders.count, 1)
+    }
+
+    func testLowDiskIsReportedDuringTheRecording() async throws {
+        let app = try makeApp()
+        app.freeBytes = 1_000_000_000
+        app.detector.onMeetingStart?(zoom)
+        try await wait { app.isRecording(self.zoom) && app.state.phase == .recording }
+        await app.coordinator.handleRecordingTimerTick(at: Date().addingTimeInterval(31))
+        XCTAssertTrue(app.wasTold("Zoom", saying: "less than 2 GB"))
+        XCTAssertTrue(app.state.captureWarning?.contains("2 GB") == true)
+        await app.coordinator.stopRecording()
+    }
+
+    func testFailedTranscriptionIsRetriedOnceAtLaunch() async throws {
+        let root = try temporaryDirectory()
+        func failed(_ name: String, daysAgo: Double, stage: RecordingFailureMetadata.Stage) throws -> RecordingSession {
+            let session = RecordingSession(root: root, start: Date(), appName: name, trigger: .manual)
+            try session.createFolder()
+            try writeCapture(to: session.systemCaptureURL)
+            try session.finalizeCapturedTracks()
+            try RecordingManifestStore.update(at: session.manifestURL) {
+                $0.lifecycle = .failed
+                $0.failure = RecordingFailureMetadata(
+                    occurredAt: Date().addingTimeInterval(-daysAgo * 86_400), stage: stage, message: "x")
+            }
+            return session
+        }
+        _ = try failed("recent", daysAgo: 1, stage: .transcription)
+        _ = try failed("old", daysAgo: 30, stage: .transcription)
+        _ = try failed("capture", daysAgo: 1, stage: .capture)
+        let app = try makeApp(root: root)
+
+        await app.coordinator.retryFailedTranscriptions()
+        try await wait { app.transcribed == ["recent"] && app.state.transcribingCount == 0 }
+        await app.coordinator.retryFailedTranscriptions()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(app.transcribed, ["recent"])
+    }
+
     func testNothingStartsWhileTheAppIsBeingClosed() async throws {
         let app = try makeApp()
         app.detector.onMeetingStart?(zoom)
@@ -382,6 +457,8 @@ final class OverlappingMeetingsTests: XCTestCase {
         let detector = MeetingDetector(appDefinitions: { [:] })
         var recorders: [FakeRecorder] = []
         var transcribed: [String] { log.values }
+        var freeBytes: Int64? = 50_000_000_000
+        var startError: Error = TestError.expected
         var failsToStart: (FakeRecorder) -> Bool = { _ in false }
         var onStart: (FakeRecorder) async -> Void = { _ in }
         let log = Log()
@@ -401,6 +478,7 @@ final class OverlappingMeetingsTests: XCTestCase {
                 recorderFactory: { [weak self] in
                     let recorder = FakeRecorder()
                     recorder.failsToStart = { [weak self] in self?.failsToStart($0) ?? false }
+                    recorder.startError = { [weak self] in self?.startError ?? TestError.expected }
                     recorder.onStart = { [weak self] in await self?.onStart($0) }
                     self?.recorders.append(recorder)
                     return recorder
@@ -412,6 +490,8 @@ final class OverlappingMeetingsTests: XCTestCase {
                         finalSession: session, processingWarning: nil, processorID: nil)
                 },
                 captureRestartDelays: [0, 0],
+                startRetryDelays: [0.02, 0.02],
+                freeSpace: { [weak self] _ in self?.freeBytes },
                 enableSystemIntegrations: false)
         }
 
@@ -440,6 +520,7 @@ final class OverlappingMeetingsTests: XCTestCase {
         nonisolated(unsafe) var sourceWarning: String?
         nonisolated(unsafe) var onStreamDied: ((Error) -> Void)?
         var failsToStart: (FakeRecorder) -> Bool = { _ in false }
+        var startError: () -> Error = { TestError.expected }
         var failsToStop = false
         var onStart: (FakeRecorder) async -> Void = { _ in }
         var onStop: () async -> Void = {}
@@ -457,7 +538,7 @@ final class OverlappingMeetingsTests: XCTestCase {
             // The real recorder leaves the main actor before it creates its files.
             await Task.yield()
             await onStart(self)
-            if failsToStart(self) { throw TestError.expected }
+            if failsToStart(self) { throw startError() }
             try session.createFolder()
             isStarted = true
         }

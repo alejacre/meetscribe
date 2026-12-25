@@ -37,6 +37,10 @@ The project follows semantic versioning once public releases begin.
 
 ### Fixed
 
+- A meeting recording that cannot start is tried again while the meeting is on
+- A warning appears during a recording when less than 2 GB are free
+- A transcription that failed in the last week gets one more try at launch
+- One rename left halfway no longer hides the other recordings
 - A meeting that starts while another is being recorded or closed is recorded too, by its own rule, or reported by name when it cannot be
 - A meeting whose recording stopped on its own (silence, interrupted capture) is offered again while it is still on
 - Stopping while the capture restarts no longer leaves a stream on or announces the finished recording as resumed

@@ -66,8 +66,32 @@ enum RecordingLibrary {
         }
     }
 
+    static let automaticTranscriptionRetryWindow: TimeInterval = 7 * 24 * 60 * 60
+
+    /// Recent recordings whose transcription failed and that were not retried
+    /// on their own yet: once each, so a bad file does not run at every launch.
+    static func automaticTranscriptionRetries(
+        _ records: [RecordingRecord],
+        excluding busy: Set<String> = [],
+        now: Date = Date()
+    ) -> [URL] {
+        records.compactMap { record in
+            guard let manifest = record.manifest,
+                  manifest.lifecycle == .failed,
+                  let failure = manifest.failure,
+                  failure.stage == .transcription,
+                  now.timeIntervalSince(failure.occurredAt) < automaticTranscriptionRetryWindow,
+                  manifest.automaticTranscriptionRetryAt == nil,
+                  !record.hasTranscript,
+                  !busy.contains(record.assetDir.standardizedFileURL.path),
+                  RecordingSession(existingNote: record.noteURL).hasReadableAudio
+            else { return nil }
+            return record.noteURL
+        }
+    }
+
     static func recordings(root: URL, limit: Int? = 5) throws -> [RecordingRecord] {
-        try RecordingFinalizer.recoverPendingMoves(root: root)
+        let conflicts = try RecordingFinalizer.recoverPendingMoves(root: root)
         let fm = FileManager.default
         let assetsRoot = root.appendingPathComponent(".assets", isDirectory: true)
         guard fm.fileExists(atPath: assetsRoot.path) else { return [] }
@@ -101,7 +125,7 @@ enum RecordingLibrary {
                 assetDir: dir,
                 modifiedAt: values.contentModificationDate ?? .distantPast,
                 manifest: manifest,
-                manifestError: manifestError)
+                manifestError: conflicts[dir.lastPathComponent] ?? manifestError)
         }
         .sorted {
             if $0.modifiedAt != $1.modifiedAt { return $0.modifiedAt > $1.modifiedAt }
@@ -137,7 +161,7 @@ enum RecordingFinalizerError: Error, LocalizedError {
         case .invalidTransaction:
             "A pending recording rename contains invalid paths."
         case .conflictingTransactionState(let id):
-            "Recording rename \(id) has conflicting files and needs manual recovery."
+            "Its rename (\(id)) stopped halfway and left duplicate files. Nothing was deleted."
         case .operationAndRollbackFailed(let operation, let rollback):
             "Recording rename failed: \(operation). Rollback also failed: \(rollback)"
         }
@@ -197,15 +221,19 @@ enum RecordingFinalizer {
         return noteDestination
     }
 
-    static func recoverPendingMoves(root: URL) throws {
+    /// Returns what could not be completed, by recording folder name: it concerns
+    /// only those recordings and must not hide the others.
+    @discardableResult
+    static func recoverPendingMoves(root: URL) throws -> [String: String] {
         try withTransactionLock {
             try recoverPendingMovesUnlocked(root: root)
         }
     }
 
-    private static func recoverPendingMovesUnlocked(root: URL) throws {
+    @discardableResult
+    private static func recoverPendingMovesUnlocked(root: URL) throws -> [String: String] {
         let assetsRoot = root.appendingPathComponent(".assets", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: assetsRoot.path) else { return }
+        guard FileManager.default.fileExists(atPath: assetsRoot.path) else { return [:] }
         let journals = try FileManager.default.contentsOfDirectory(
             at: assetsRoot,
             includingPropertiesForKeys: nil)
@@ -214,12 +242,24 @@ enum RecordingFinalizer {
                     && $0.pathExtension == "json"
             }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var problems: [String: String] = [:]
         for journal in journals {
-            let transaction = try JSONDecoder().decode(
-                RecordingMoveTransaction.self,
-                from: Data(contentsOf: journal))
-            try recover(transaction, root: root, journal: journal)
+            do {
+                let transaction = try JSONDecoder().decode(
+                    RecordingMoveTransaction.self,
+                    from: Data(contentsOf: journal))
+                do {
+                    try recover(transaction, root: root, journal: journal)
+                } catch {
+                    problems[transaction.sourceBasename] = error.localizedDescription
+                    problems[transaction.destinationBasename] = error.localizedDescription
+                }
+            } catch {
+                NSLog("MeetScribe: unreadable rename record %@: %@",
+                      journal.lastPathComponent, error.localizedDescription)
+            }
         }
+        return problems
     }
 
     private static func withTransactionLock<T>(

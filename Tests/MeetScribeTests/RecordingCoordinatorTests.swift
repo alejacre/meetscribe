@@ -870,6 +870,18 @@ final class RecordingCoordinatorTests: XCTestCase {
             .writeFailed)
     }
 
+    func testLowDiskIsAProblemUnderTwoGigabytes() {
+        let start = Date()
+        func kind(_ bytes: Int64?) -> RecordingCoordinator.CaptureProblem.Kind? {
+            RecordingCoordinator.captureProblem(
+                health: CaptureHealth(), recordingStart: start, now: start, freeBytes: bytes)?.kind
+        }
+        XCTAssertEqual(kind(1_900_000_000), .lowDisk)
+        XCTAssertNil(kind(2_100_000_000))
+        XCTAssertNil(kind(nil))
+        XCTAssertNotNil(RecordingCoordinator.freeSpace(at: FileManager.default.temporaryDirectory))
+    }
+
     func testTerminationFinalizesActiveRecording() async throws {
         let root = try temporaryDirectory("coordinator-termination")
         defer { try? FileManager.default.removeItem(at: root) }

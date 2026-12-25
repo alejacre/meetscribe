@@ -89,6 +89,8 @@ struct RecordingManifest: Codable, Equatable, Sendable {
     var lifecycle: RecordingLifecycle
     var transcript: TranscriptRunMetadata?
     var failure: RecordingFailureMetadata?
+    /// Set when a failed transcription was started again at launch: only once.
+    var automaticTranscriptionRetryAt: Date?
     var publicationRequestedAt: Date?
     var destinations: [DestinationPublication]
 

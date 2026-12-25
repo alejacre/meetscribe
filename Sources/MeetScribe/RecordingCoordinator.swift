@@ -17,9 +17,13 @@ final class RecordingCoordinator: ObservableObject {
     /// A longer pause between two one-second ticks means the Mac was asleep.
     static let sleepGap: TimeInterval = 60
     static let defaultCaptureRestartDelays: [TimeInterval] = [1, 3, 10]
+    /// Waits before starting again a meeting recording that could not start.
+    static let defaultStartRetryDelays: [TimeInterval] = [3, 10, 30]
+    static let lowDiskBytes: Int64 = 2_000_000_000
+    static let diskCheckInterval: TimeInterval = 30
 
     struct CaptureProblem: Equatable {
-        enum Kind: Hashable { case writeFailed, microphoneStalled, silent }
+        enum Kind: Hashable { case writeFailed, microphoneStalled, lowDisk, silent }
         let kind: Kind
         let message: String
     }
@@ -91,6 +95,10 @@ final class RecordingCoordinator: ObservableObject {
     /// Oldest first.
     private var active: [ActiveRecording] = []
     private var waiting: [String: WaitingMeeting] = [:]
+    /// Meetings whose recording could not start and will be tried again.
+    private var startRetries: [String: UUID] = [:]
+    private var freeBytes: Int64?
+    private var diskCheckedAt: Date?
     private let startedRecordings = StartedRecordings()
     private var isTerminating = false
     private var startError: String?
@@ -109,6 +117,8 @@ final class RecordingCoordinator: ObservableObject {
     private let backgroundWork: RecordingBackgroundWorkController
     private let silenceAutoStopInterval: TimeInterval
     private let captureRestartDelays: [TimeInterval]
+    private let startRetryDelays: [TimeInterval]
+    private let freeSpace: (URL) -> Int64?
     private var scannedRecordings: [RecordingRecord]?
     /// Serializes library scans, retention, and launch recovery off the main thread.
     private let libraryQueue = DispatchQueue(label: "meetscribe.library", qos: .utility)
@@ -133,6 +143,8 @@ final class RecordingCoordinator: ObservableObject {
         publicationRunner: RecordingPublicationRunner = .live,
         silenceAutoStopInterval: TimeInterval = RecordingCoordinator.meetingSilenceAutoStopInterval,
         captureRestartDelays: [TimeInterval] = RecordingCoordinator.defaultCaptureRestartDelays,
+        startRetryDelays: [TimeInterval] = RecordingCoordinator.defaultStartRetryDelays,
+        freeSpace: @escaping (URL) -> Int64? = RecordingCoordinator.freeSpace,
         enableSystemIntegrations: Bool = true
     ) {
         self.state = state
@@ -142,6 +154,8 @@ final class RecordingCoordinator: ObservableObject {
         self.mixer = mixer
         self.silenceAutoStopInterval = silenceAutoStopInterval
         self.captureRestartDelays = captureRestartDelays
+        self.startRetryDelays = startRetryDelays
+        self.freeSpace = freeSpace
         self.backgroundWork = RecordingBackgroundWorkController(
             state: state,
             notifier: notifier,
@@ -210,6 +224,7 @@ final class RecordingCoordinator: ObservableObject {
         if enableSystemIntegrations {
             Task { @MainActor [weak self] in
                 await self?.recoverInterruptedRecordings()
+                await self?.retryFailedTranscriptions()
                 await self?.resumePendingPublications()
                 await self?.retryFailedTranscriptProcessing()
             }
@@ -315,7 +330,10 @@ final class RecordingCoordinator: ObservableObject {
         let name = displayName(bundleID: meeting.bundleID)
         detectedMeetings.removeValue(forKey: meeting.bundleID)
         state.pendingMeetingPrompts.removeAll { $0.bundleID == meeting.bundleID }
-        if waiting.removeValue(forKey: meeting.bundleID) != nil { reportNotRecorded(name) }
+        let wasRetrying = startRetries.removeValue(forKey: meeting.bundleID) != nil
+        if waiting.removeValue(forKey: meeting.bundleID) != nil || wasRetrying {
+            reportNotRecorded(name)
+        }
         for recording in active
         where recording.isCapturing && recording.meeting?.bundleID == meeting.bundleID {
             notifier.notify(
@@ -367,7 +385,8 @@ final class RecordingCoordinator: ObservableObject {
     func startRecording(
         trigger: RecordingTriggerKind = .manual,
         meeting: DetectedMeeting? = nil,
-        audioMode: RecordingAudioMode? = nil
+        audioMode: RecordingAudioMode? = nil,
+        startAttempt: Int = 0
     ) async {
         guard !isTerminating else { return }
         let selectedAudioMode = audioMode ?? settings.recordingAudioMode
@@ -375,6 +394,7 @@ final class RecordingCoordinator: ObservableObject {
         if let associatedMeeting {
             guard !isCapturing(associatedMeeting.bundleID) else { return }
             waiting.removeValue(forKey: associatedMeeting.bundleID)
+            startRetries.removeValue(forKey: associatedMeeting.bundleID)
             state.pendingMeetingPrompts.removeAll {
                 $0.bundleID == associatedMeeting.bundleID
             }
@@ -423,7 +443,8 @@ final class RecordingCoordinator: ObservableObject {
                 recording: recording,
                 trigger: trigger,
                 audioMode: selectedAudioMode,
-                startedNextToCapture: startedNextToCapture)
+                startedNextToCapture: startedNextToCapture,
+                startAttempt: startAttempt)
             // Nothing is left whose stop would start them.
             if !active.contains(where: \.holdsCapture) { startWaitingMeetings() }
             return
@@ -459,9 +480,15 @@ final class RecordingCoordinator: ObservableObject {
         recording: ActiveRecording,
         trigger: RecordingTriggerKind,
         audioMode: RecordingAudioMode,
-        startedNextToCapture: Bool
+        startedNextToCapture: Bool,
+        startAttempt: Int
     ) {
         let reason = error.localizedDescription
+        // SCShareableContent fails without the Screen Recording grant; surface
+        // a deep link to the right Privacy pane instead of a dead-end error.
+        let needsPermission = (error as NSError).domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain"
+            || reason.localizedCaseInsensitiveContains("permission")
+            || reason.contains("No display found")
         if let meeting = stillOn(recording), !recording.stopRequestedDuringStart {
             if startedNextToCapture || active.contains(where: \.holdsCapture) {
                 waiting[meeting.bundleID] = WaitingMeeting(
@@ -473,10 +500,21 @@ final class RecordingCoordinator: ObservableObject {
                     category: "INFO")
                 return
             }
-            offer(
-                meeting,
-                title: "\(recording.name) is not being recorded",
-                body: "The recording could not start: \(reason)")
+            // Without the permission every try would only ask for it again.
+            let retries = !needsPermission && startAttempt < startRetryDelays.count
+            if retries {
+                retryStart(
+                    meeting, trigger: trigger, audioMode: audioMode, attempt: startAttempt)
+            }
+            if startAttempt == 0 || !retries {
+                offer(
+                    meeting,
+                    title: "\(recording.name) is not being recorded",
+                    body: "The recording could not start: \(reason)"
+                        + (retries ? " Trying again." : ""))
+            } else {
+                addPrompt(meeting)
+            }
         } else {
             notifier.notify(title: "Recording failed to start: \(recording.name)",
                             body: reason, category: "INFO")
@@ -484,11 +522,26 @@ final class RecordingCoordinator: ObservableObject {
         let message = "Could not start recording: \(reason)"
         startError = message
         state.lastError = message
-        // SCShareableContent fails without the Screen Recording grant; surface
-        // a deep link to the right Privacy pane instead of a dead-end error.
-        state.showPermissionHelp = (error as NSError).domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain"
-            || reason.localizedCaseInsensitiveContains("permission")
-            || reason.contains("No display found")
+        state.showPermissionHelp = needsPermission
+    }
+
+    /// Tries again while the meeting is on. Stopping, or a start by any other
+    /// way, drops it.
+    private func retryStart(
+        _ meeting: DetectedMeeting,
+        trigger: RecordingTriggerKind,
+        audioMode: RecordingAudioMode,
+        attempt: Int
+    ) {
+        let token = UUID()
+        startRetries[meeting.bundleID] = token
+        let delay = startRetryDelays[attempt]
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, self.startRetries[meeting.bundleID] == token else { return }
+            await self.startRecording(
+                trigger: trigger, meeting: meeting, audioMode: audioMode, startAttempt: attempt + 1)
+        }
     }
 
     /// The capture that kept these meetings out is gone.
@@ -634,7 +687,8 @@ final class RecordingCoordinator: ObservableObject {
         health: CaptureHealth,
         recordingStart: Date,
         now: Date,
-        warnsWhenSilent: Bool = false
+        warnsWhenSilent: Bool = false,
+        freeBytes: Int64? = nil
     ) -> CaptureProblem? {
         if let error = health.lastWriteError,
            let at = health.lastWriteErrorAt,
@@ -654,6 +708,12 @@ final class RecordingCoordinator: ObservableObject {
                     + "\(Int(captureStallInterval)) seconds. Check the input device; "
                     + "computer audio is still being recorded.")
         }
+        if let freeBytes, freeBytes < lowDiskBytes {
+            return CaptureProblem(
+                kind: .lowDisk,
+                message: "Recording problem: less than 2 GB free on the disk. "
+                    + "An hour of recording needs about 0.7 GB; free some space.")
+        }
         if warnsWhenSilent,
            now.timeIntervalSince(health.lastSoundAt ?? recordingStart) >= silentCaptureInterval
         {
@@ -668,13 +728,19 @@ final class RecordingCoordinator: ObservableObject {
         return nil
     }
 
+    nonisolated static func freeSpace(at folder: URL) -> Int64? {
+        try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage
+    }
+
     private func surfaceCaptureProblems(_ recording: ActiveRecording, now: Date) {
         guard let problem = Self.captureProblem(
             health: recording.recorder.captureHealth,
             recordingStart: recording.session.start,
             now: now,
             // Meeting-linked recordings already warn and stop on silence.
-            warnsWhenSilent: recording.meeting == nil)
+            warnsWhenSilent: recording.meeting == nil,
+            freeBytes: freeBytes)
         else {
             recording.captureWarning = nil
             recording.dismissedProblem = nil
@@ -701,6 +767,10 @@ final class RecordingCoordinator: ObservableObject {
     }
 
     func handleRecordingTimerTick(at now: Date) async {
+        if diskCheckedAt.map({ now.timeIntervalSince($0) >= Self.diskCheckInterval }) ?? true {
+            diskCheckedAt = now
+            freeBytes = freeSpace(settings.outputFolder)
+        }
         var silent: [ActiveRecording] = []
         for recording in active where recording.phase == .recording {
             // The timer does not fire while the Mac sleeps, and those minutes are
@@ -778,6 +848,7 @@ final class RecordingCoordinator: ObservableObject {
                 category: "INFO")
         }
         waiting = [:]
+        startRetries = [:]
         let stops = active.map { recording in Task { await stop(recording) } }
         for stop in stops { await stop.value }
     }
@@ -943,6 +1014,28 @@ final class RecordingCoordinator: ObservableObject {
             else { continue }
             automaticRetryCounts[key] = count + 1
             retryTranscriptProcessing(note: note)
+        }
+    }
+
+    /// Gives a transcription that failed (Whisper killed, disk full) one more
+    /// try at launch, without waiting for the button.
+    func retryFailedTranscriptions() async {
+        let root = settings.outputFolder
+        let busyBefore = backgroundWork.activeAssetPaths
+        guard let notes = try? await onLibraryQueue({
+            RecordingLibrary.automaticTranscriptionRetries(
+                try RecordingLibrary.recordings(root: root, limit: nil), excluding: busyBefore)
+        }) else { return } // The launch scan already reported an unreadable library.
+        for note in notes {
+            let session = RecordingSession(existingNote: note)
+            guard !backgroundWork.isWorking(on: session.assetDir) else { continue }
+            do {
+                // Saved first: a crash during the retry must not repeat it forever.
+                try RecordingManifestStore.update(at: session.manifestURL) {
+                    $0.automaticTranscriptionRetryAt = Date()
+                }
+            } catch { continue }
+            transcribeInBackground(session: session)
         }
     }
 
